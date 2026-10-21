@@ -18,15 +18,20 @@ interface PlanQuota {
   weekly: number | undefined;
   /** 每月百分比 */
   monthly: number | undefined;
+  /** 拉取失败原因（用于状态栏提示；成功时不设） */
+  error?: "no-credential" | "fetch-failed";
 }
 
-/** 各 provider 独立的订阅配额缓存 */
-let goQuota: PlanQuota = { fiveHour: undefined, weekly: undefined, monthly: undefined };
-let ccQuota: PlanQuota = { fiveHour: undefined, weekly: undefined, monthly: undefined };
-let quotaFetchedAt = 0;
+const EMPTY_QUOTA: PlanQuota = { fiveHour: undefined, weekly: undefined, monthly: undefined };
+
+/** 各 provider 独立的订阅配额缓存（含各自的拉取时间） */
+let goQuota: PlanQuota = EMPTY_QUOTA;
+let ccQuota: PlanQuota = EMPTY_QUOTA;
+let goFetchedAt = 0;
+let ccFetchedAt = 0;
 const QUOTA_TTL_MS = 30_000; // 30s 内不重复请求（配额更新更及时）
 
-/** 从 auth.json 读取 provider 的 API key 或 cookie */
+/** 从 auth.json 读取 provider 的 API key 或 cookie（目前仅 OpenCode Go 使用） */
 async function getAuthEntry(provider: string): Promise<{ key?: string; cookie?: string } | undefined> {
   try {
     const { readFile } = await import("node:fs/promises");
@@ -37,20 +42,6 @@ async function getAuthEntry(provider: string): Promise<{ key?: string; cookie?: 
     const e = d?.[provider];
     if (!e) return undefined;
     return { key: e.key, cookie: e.value ?? e.cookie };
-  } catch {
-    return undefined;
-  }
-}
-
-/** 读取 Command Code 登录 cookie（独立文件，避免污染 auth.json） */
-async function getCommandCodeCookie(): Promise<string | undefined> {
-  try {
-    const { readFile } = await import("node:fs/promises");
-    const { join } = await import("node:path");
-    const { homedir } = await import("node:os");
-    const raw = await readFile(join(homedir(), ".pi", "agent", "command-code-cookie.txt"), "utf-8");
-    const cookie = raw.trim();
-    return cookie || undefined;
   } catch {
     return undefined;
   }
@@ -82,85 +73,203 @@ async function fetchOpenCodeGoQuota(): Promise<PlanQuota> {
   }
 }
 
-/** Command Code 计划一览（5h/周/月上限美元，2026-08 官网数据） */
-const CC_PLANS: Record<string, { monthlyUsd: number; fiveHourCap: number; weeklyCap: number }> = {
-  "individual-go": { monthlyUsd: 10, fiveHourCap: 3, weeklyCap: 6 },
-  "individual-goat": { monthlyUsd: 70, fiveHourCap: 14, weeklyCap: 35 },
-  "individual-pro": { monthlyUsd: 80, fiveHourCap: 16, weeklyCap: 40 },
-  "individual-max": { monthlyUsd: 150, fiveHourCap: 45, weeklyCap: 90 },
-  "individual-ultra": { monthlyUsd: 300, fiveHourCap: 90, weeklyCap: 180 },
-};
+/**
+ * Command Code 配额数据源（与 pi-commandcode-provider 的 /commandcode-quota 同一套 alpha 端点）。
+ *
+ * 旧实现走 `https://api.commandcode.ai/internal/billing/{credits,subscriptions}` + 浏览器 Cookie，
+ * 2026-10 起该端点已不再接受 Cookie（一律 401 `UNAUTHORIZED`），状态栏因此永远显示「配额 --」。
+ * 现在改用 Provider API：`Authorization: Bearer <API key>`。
+ */
+const CC_API_BASE = "https://api.commandcode.ai";
+const CC_QUOTA_TIMEOUT_MS = 15_000;
 
-/** 拉取 Command Code 订阅配额（billing 端点，需登录 cookie） */
-async function fetchCommandCodeQuota(): Promise<PlanQuota> {
-  const cookie = await getCommandCodeCookie();
-  if (!cookie) return { fiveHour: undefined, weekly: undefined, monthly: undefined };
+/** Command Code 的 provider id（pi-commandcode-provider 注册为 "commandcode"；兼容官方 CLI 的 "command-code"） */
+const CC_PROVIDERS = new Set(["commandcode", "command-code"]);
+
+/** 凭据文件查找顺序，与 pi-commandcode-provider 的 src/api-key.ts 一致 */
+const CC_AUTH_PATHS: readonly (readonly string[])[] = [
+  [".commandcode", "auth.json"],
+  [".pi", "agent", "auth.json"],
+  [".omp", "agent", "auth.json"],
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 非负有限数字才认；NaN / 负数 / 非数字一律视为缺失 */
+function numOrUndefined(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** 取第一个对象型候选（兼容 camelCase / snake_case 与嵌套位置的差异） */
+function firstRecord(...values: unknown[]): Record<string, unknown> | undefined {
+  return values.find(isRecord) as Record<string, unknown> | undefined;
+}
+
+/** used / cap → 百分比（cap 缺失或为 0 时返回 undefined） */
+function percentOf(used: number | undefined, cap: number | undefined): number | undefined {
+  if (used === undefined || cap === undefined || cap <= 0) return undefined;
+  return Math.min(100, (used / cap) * 100);
+}
+
+/** 从 auth.json 的凭据条目里取 key（pi 的 api 型 / oauth 型 / 官方 CLI 的裸 key 三种 shape） */
+function apiKeyFromCredential(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const type = value.type;
+  if (type === "oauth") return typeof value.access === "string" ? value.access : undefined;
+  if (type === "api") return typeof value.key === "string" ? value.key : undefined;
+  if (typeof value.access === "string") return value.access;
+  if (typeof value.key === "string") return value.key;
+  return undefined;
+}
+
+/**
+ * 解析 Command Code API key。
+ *
+ * 顺序与 pi-commandcode-provider 一致：环境变量 → ~/.commandcode/auth.json →
+ * ~/.pi/agent/auth.json → ~/.omp/agent/auth.json。auth.json 里的条目名可能是官方 CLI 写的
+ * "command-code"，也可能是 pi provider id "commandcode"，两者都认。
+ *
+ * 注意：不要再依赖 ~/.pi/agent/command-code-cookie.txt —— 那是旧 Cookie 方案的遗留文件，
+ * 过期后表现为「配额永远不显示」，且无法区分「过期」与「没有配额」。
+ */
+async function getCommandCodeApiKey(): Promise<string | undefined> {
+  const env = process.env.COMMAND_CODE_API_KEY || process.env.COMMANDCODE_API_KEY;
+  if (env) return env;
+
   try {
-    const headers: Record<string, string> = {
-      "Cookie": cookie,
-      "Accept": "application/json, text/plain, */*",
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
-      "Origin": "https://commandcode.ai",
-      "Referer": "https://commandcode.ai/",
-    };
-    // 并行拉 credits + subscriptions
-    const [creditsRes, subsRes] = await Promise.all([
-      fetch("https://api.commandcode.ai/internal/billing/credits", { headers }),
-      fetch("https://api.commandcode.ai/internal/billing/subscriptions", { headers }),
-    ]);
-    if (!creditsRes.ok || !subsRes.ok) return { fiveHour: undefined, weekly: undefined, monthly: undefined };
-
-    const credits = await creditsRes.json() as {
-      credits?: {
-        monthlyCredits?: number; // 剩余（美元）
-        windowLimits?: {
-          fiveHour?: { used?: number; cap?: number };
-          weekly?: { used?: number; cap?: number };
-        };
-      };
-    };
-    const subs = await subsRes.json() as {
-      data?: { planId?: string };
-    };
-
-    const planId = subs.data?.planId ?? "";
-    const plan = CC_PLANS[planId];
-    const c = credits.credits;
-    if (!c || !plan) return { fiveHour: undefined, weekly: undefined, monthly: undefined };
-
-    // 兼容两种 shape：windowLimits 在 credits 内或响应顶层
-    const wl = (c as any).windowLimits ?? (c as any).window_limits ?? (credits as any).windowLimits ?? (credits as any).window_limits;
-
-    // 5h / 周：used/cap 算百分比
-    const fiveUsed = wl?.fiveHour?.used ?? wl?.five_hour?.used ?? 0;
-    const fiveCap = wl?.fiveHour?.cap ?? wl?.five_hour?.cap ?? plan.fiveHourCap;
-    const weekUsed = wl?.weekly?.used ?? 0;
-    const weekCap = wl?.weekly?.cap ?? plan.weeklyCap;
-    // 月：已用 = 总额 - 剩余
-    const monthlyUsed = Math.max(0, plan.monthlyUsd - (c.monthlyCredits ?? 0));
-
-    return {
-      fiveHour: fiveCap > 0 ? Math.min(100, (fiveUsed / fiveCap) * 100) : undefined,
-      weekly: weekCap > 0 ? Math.min(100, (weekUsed / weekCap) * 100) : undefined,
-      monthly: plan.monthlyUsd > 0 ? Math.min(100, (monthlyUsed / plan.monthlyUsd) * 100) : undefined,
-    };
+    const { readFile } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const { homedir } = await import("node:os");
+    const home = homedir();
+    for (const parts of CC_AUTH_PATHS) {
+      try {
+        const parsed: unknown = JSON.parse(await readFile(join(home, ...parts), "utf-8"));
+        if (!isRecord(parsed)) continue;
+        if (typeof parsed.apiKey === "string" && parsed.apiKey) return parsed.apiKey;
+        for (const name of ["commandcode", "command-code"]) {
+          const entry = parsed[name];
+          if (typeof entry === "string" && entry) return entry;
+          const key = apiKeyFromCredential(entry);
+          if (key) return key;
+        }
+      } catch {
+        // 文件不存在或格式错误：继续看下一个来源
+      }
+    }
   } catch {
-    return { fiveHour: undefined, weekly: undefined, monthly: undefined };
+    return undefined;
+  }
+  return undefined;
+}
+
+/** 带超时信号的 Command Code alpha 端点 GET；非 2xx 抛带 status 的错误 */
+async function ccGet(path: string, key: string, signal: AbortSignal): Promise<unknown> {
+  const res = await fetch(`${CC_API_BASE}${path}`, {
+    headers: { accept: "application/json", Authorization: `Bearer ${key}` },
+    signal,
+  });
+  if (!res.ok) {
+    const error = new Error(`Command Code ${path} failed with ${res.status}`) as Error & { status?: number };
+    error.status = res.status;
+    throw error;
+  }
+  return res.json();
+}
+
+/**
+ * 拉取 Command Code 订阅配额。
+ *
+ * - 5h / 周：`/alpha/billing/credits` 的 `windowLimits.{fiveHour,weekly}`，used / cap
+ * - 月：`/alpha/usage/summary` 的本计费周期 totalCost（已用）与 `credits.monthlyCredits`（剩余），
+ *   总量取两者之和 —— 这样 GOAT 以外的套餐、加减额度、购买额外 credits 都不会算错，
+ *   也不需要维护写死的套餐价目表（旧实现的 CC_PLANS 一旦 planId 对不上就整行消失）
+ * - 组织账号需要 `orgId`，从 `/alpha/whoami` 取；个人账号为 null，直接省略该参数
+ */
+async function fetchCommandCodeQuota(): Promise<PlanQuota> {
+  const key = await getCommandCodeApiKey();
+  if (!key) return { ...EMPTY_QUOTA, error: "no-credential" };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CC_QUOTA_TIMEOUT_MS);
+  try {
+    let orgId: string | undefined;
+    try {
+      const who = await ccGet("/alpha/whoami", key, controller.signal);
+      const org = isRecord(who) ? firstRecord(who.org) : undefined;
+      if (org && typeof org.id === "string") orgId = org.id;
+    } catch (error) {
+      // key 无效时不必继续请求另外两个端点（它们只会同样 401）
+      const status = (error as { status?: number }).status;
+      if (status === 401 || status === 403) return { ...EMPTY_QUOTA, error: "fetch-failed" };
+    }
+
+    const query = orgId ? `?orgId=${encodeURIComponent(orgId)}` : "";
+    const [creditsRaw, summaryRaw] = await Promise.all([
+      ccGet(`/alpha/billing/credits${query}`, key, controller.signal).catch(() => undefined),
+      ccGet(`/alpha/usage/summary${query}`, key, controller.signal).catch(() => undefined),
+    ]);
+
+    const creditsRoot = isRecord(creditsRaw) ? creditsRaw : undefined;
+    const credits = isRecord(creditsRoot?.credits) ? creditsRoot.credits : undefined;
+    // 线上响应里 windowLimits 在顶层；同时兼容嵌在 credits 内与 snake_case 的历史形状
+    const windowLimits = firstRecord(
+      creditsRoot?.windowLimits,
+      creditsRoot?.window_limits,
+      credits?.windowLimits,
+      credits?.window_limits,
+    );
+    const fiveHour = firstRecord(windowLimits?.fiveHour, windowLimits?.five_hour);
+    const weekly = firstRecord(windowLimits?.weekly);
+
+    const monthlyRemaining = numOrUndefined(credits?.monthlyCredits) ?? numOrUndefined(credits?.monthly_credits);
+    const monthlyUsed = numOrUndefined(isRecord(summaryRaw) ? summaryRaw.totalCost : undefined);
+    // 只有“已用”和“剩余”都拿到才能算月百分比；只拿到一个时宁可留空，
+    // 否则会把“剩余未知”当成 0 而显示 100%
+    const monthlyTotal =
+      monthlyUsed !== undefined && monthlyRemaining !== undefined ? monthlyUsed + monthlyRemaining : 0;
+
+    const quota: PlanQuota = {
+      fiveHour: percentOf(numOrUndefined(fiveHour?.used), numOrUndefined(fiveHour?.cap)),
+      weekly: percentOf(numOrUndefined(weekly?.used), numOrUndefined(weekly?.cap)),
+      monthly: monthlyTotal > 0 ? Math.min(100, ((monthlyUsed ?? 0) / monthlyTotal) * 100) : undefined,
+    };
+    if (quota.fiveHour === undefined && quota.weekly === undefined && quota.monthly === undefined) {
+      // 端点通了但结构不认识（上游改版）——标成失败，比显示「配额 --」更容易发现
+      return { ...EMPTY_QUOTA, error: "fetch-failed" };
+    }
+    return quota;
+  } catch {
+    return { ...EMPTY_QUOTA, error: "fetch-failed" };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 /** 按 provider 拉取对应订阅配额（带缓存；force 时强制刷新） */
 async function fetchPlanQuota(provider: string, force = false): Promise<PlanQuota> {
-  const now = Date.now();
-  if (!force && now - quotaFetchedAt < QUOTA_TTL_MS) {
-    return provider === "opencode-go" ? goQuota : ccQuota;
+  const isGo = provider === "opencode-go";
+  const isCc = CC_PROVIDERS.has(provider);
+  if (!isGo && !isCc) return EMPTY_QUOTA;
+
+  // 每个 provider 独立 TTL：切换 provider 时不会读到另一家的缓存
+  const fetchedAt = isGo ? goFetchedAt : ccFetchedAt;
+  const cached = isGo ? goQuota : ccQuota;
+  if (!force && Date.now() - fetchedAt < QUOTA_TTL_MS) return cached;
+
+  const quota = isGo ? await fetchOpenCodeGoQuota() : await fetchCommandCodeQuota();
+  if (isGo) {
+    goQuota = quota;
+    goFetchedAt = Date.now();
+  } else {
+    ccQuota = quota;
+    ccFetchedAt = Date.now();
   }
-  const [go, cc] = await Promise.all([fetchOpenCodeGoQuota(), fetchCommandCodeQuota()]);
-  goQuota = go;
-  ccQuota = cc;
-  quotaFetchedAt = now;
-  return provider === "opencode-go" ? goQuota : ccQuota;
+  return quota;
 }
+
+
 
 /** 根据百分比选色（状态栏色阶） */
 function pctColor(pct: number): any {
@@ -280,18 +389,18 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.setStatus("s6", undefined as any);
     }
 
-    // 订阅配额 — 仅当当前 provider 是订阅制（OpenCode Go / Command Code）时显示
-    // Command Code 只有一个 provider id："commandcode"（捆绑的 pi-commandcode-provider）。
-    // 配额走订阅 billing 端点 + 登录 cookie，与 provider 注册方式无关，同一账号通用。
+    // 订阅配额 — 仅当当前 provider 是订阅制（OpenCode Go / Command Code）时显示。
+    // Command Code 的 provider id 是 "commandcode"（pi-commandcode-provider），额外兼容官方 CLI 的 "command-code"。
+    // 配额取 Provider API（Bearer key），与浏览器 Cookie 无关。
     const prov = ctx.model?.provider ?? "";
-    const isSubscribed = prov === "opencode-go" || prov === "commandcode";
-    if (!isSubscribed) {
+    const isGo = prov === "opencode-go";
+    if (!isGo && !CC_PROVIDERS.has(prov)) {
       ctx.ui.setStatus("s7", undefined as any);
       return;
     }
 
     // 按当前 provider 取对应配额（go 显示 opencode，cc 显示 command code）
-    const q = prov === "opencode-go" ? goQuota : ccQuota;
+    const q = isGo ? goQuota : ccQuota;
     const parts: string[] = [];
     if (q.fiveHour !== undefined) {
       parts.push(t.fg(pctColor(q.fiveHour), `5h ${formatPercent(q.fiveHour)}`));
@@ -304,13 +413,19 @@ export default function (pi: ExtensionAPI) {
     }
     if (parts.length > 0) {
       ctx.ui.setStatus("s7", parts.join(" "));
+    } else if (q.error === "no-credential") {
+      // 没登录/没配 key：直接说清楚，别让人以为是“没配额”
+      ctx.ui.setStatus("s7", t.fg("dim", "配额 未登录"));
+    } else if (q.error === "fetch-failed") {
+      // 有 key 但请求/解析失败（上游改版、网络、key 失效）
+      ctx.ui.setStatus("s7", t.fg("warning", "配额 拉取失败"));
     } else {
       ctx.ui.setStatus("s7", t.fg("dim", "配额 --"));
     }
   }
 
   function clear(ctx: ExtensionContext) {
-    for (const k of ["s1", "s2", "s3", "s4", "s5", "s6"] as const) {
+    for (const k of ["s1", "s2", "s3", "s4", "s5", "s6", "s7"] as const) {
       ctx.ui.setStatus(k, undefined as any);
     }
   }
