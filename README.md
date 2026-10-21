@@ -109,6 +109,7 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 - **`before_agent_start` 变成联合类型**（1.2.0）：除用户 prompt（`messageType: "user"`，带 `prompt`/`images`）外，`pi.sendMessage(..., { triggerTurn: true })` 触发的运行也会发这个事件（`messageType: "custom"`，带 `message`、**没有 `prompt`**）。只处理用户输入的 handler 必须先判 `event.messageType === "user"`，否则读 `event.prompt` 会取到 `undefined`（类型上也会报错）；`session-auto-name` 已加此保护。
 - **主题 schema 改为已发布地址并收紧校验**（1.2.0）：`$schema` 应写 `https://pi.dev/schemas/theme.schema.json`，且**启动时加载的主题也走同一套校验**（以前只有 `/reload` 才校验）。主题是 strict 的：顶层字段与 `colors`/`export` 的 token 都不接受未知项，可复用颜色一律放 `vars`。本仓库 yumei 主题已换新 schema 地址，并用 pi 自带的 `schemas/theme.schema.json` 验证通过。
 - 其余 1.2.0 变化对本仓库无影响（codemode 声明展示输入约束与 `@` 默认值、codemode 行显示耗时、`pi mcp list --json` 改成报 `resources: true`、OpenRouter 按 key 列模型、压缩摘要不再带 thinking 块）。
+- **1.3.0 对本仓库无破坏性影响**：新增 `sessionShareDestination` 设置（`/share` 上传目的地可选 `auto`/`gist`/`radius`）；`--model` 重名时优先选**有凭据**的 provider；恢复会话时会保留会话中激活的工具（`--tools +name`/`-name` 叠加在恢复结果上）；切换模型时丢弃旧模型的 thinking 块。插件侧只受影响的是计划模式：`before_agent_start` 的 `messageType === "custom"` 运行需早退，`@narumitw/pi-plan-mode` 0.59.4 已修，本仓库已随升级收录。
 
 ### 刻意锁定不升级的依赖
 
@@ -117,13 +118,13 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 
 ### Command Code 接入
 
-Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的 69 个模型目录）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
+Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.7.8 快照 93 个，本机 `--list-models` 可见 96 个）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
 
 推荐默认模型：`commandcode` / `deepseek/deepseek-v4.1-flash`（旧的 `deepseek-v4.1-flash-expires-on-0910` 预览模型已随 DeepSeek 正式版发布而弃用）。
 
 > 早期 `provider-switch` 里还手写过一套 `command-code` provider（21 个模型 + 静态清单）。它与 `commandcode` 指向**同一个上游**（`api.commandcode.ai/provider/v1`），却各自维护模型清单，既重复又容易混淆，且连接不稳——已于 2026-09-16 删除，`/switch cc`、`/switch cco`、`/switch commandcode` 现在都指向 `commandcode`。
 >
-> 状态栏的订阅配额仍走订阅 billing 端点 + `~/.pi/agent/command-code-cookie.txt` 的登录 cookie（账号级，与 provider 注册方式无关）。cookie 过期时状态栏会显示「配额 --」，也可用官方的 `/commandcode-quota` 查看。
+> 状态栏的订阅配额走 Provider API 的 alpha 端点（`Authorization: Bearer <API key>`，与 `/commandcode-quota` 同一套数据源），**不再依赖浏览器 Cookie**。key 来源：`COMMAND_CODE_API_KEY` 环境变量 → `~/.commandcode/auth.json` → `~/.pi/agent/auth.json` → `~/.omp/agent/auth.json`（条目名 `commandcode` / `command-code` 都认）。旧的 `~/.pi/agent/command-code-cookie.txt` 已废弃——`internal/billing` 端点现在对 Cookie 一律返回 401，表现为状态栏永远显示「配额 --」。
 
 ## 指令速查
 
@@ -230,7 +231,7 @@ pi update --models         # 刷新模型目录（/model 列表）
 检查清单：
 
 1. **类型检查**：`npm run typecheck` 必须 0 错误（CI 也会跑）
-2. **依赖漂移**：devDependencies 的 `@earendil-works/*` 应跟随本机 `pi --version`，`typebox` **对齐 pi 自带的精确版本**（0.99.1 → `1.3.27`，1.2.0 仍是 `1.3.27`；写成别的版本会让 npm 在 `@earendil-works/*` 下多装一份嵌套副本）；升级后重跑 typecheck
+2. **依赖漂移**：devDependencies 的 `@earendil-works/*` 应跟随本机 `pi --version`，`typebox` **对齐 pi 自带的精确版本**（0.99.1 起一直是 `1.3.27`，1.2.0 / 1.3.0 仍相同；写成别的版本会让 npm 在 `@earendil-works/*` 下多装一份嵌套副本）；升级后重跑 typecheck
 3. **升级 pi 本身（`pi update`）后额外查四件事**：
    - **内建 provider 的模型 id 是否改名**：0.86 把 `deepseek-v4-flash` 改成 `deepseek-flash`，写死模型 id 的快捷方式（如 `/switch ds`）会失效 → 关键快捷方式已改为按可用模型动态解析
    - **默认 model 是否还在目录里**：`pi --list-models --offline | grep <id>` 确认 `settings.json` 的 `defaultModel` 仍存在
@@ -239,7 +240,7 @@ pi update --models         # 刷新模型目录（/model 列表）
    - **插件是否改用新的工具暴露方式**：上游可能把工具改成 `exposure: "codemode"` / `"deferred"`（chrome-devtools 0.54 就是），此时必须启用 `defaultTools: ["+codemode"]` 或在插件设置里切 `direct`/`lazy`，否则工具**静默消失**（pi 只在启动时提示一次）。升级后用本文的暗号实验顺手问一句「列出你要用的浏览器工具」验证
 4. **捆绑插件升级**：`npm outdated` 有新版 → **先确认上游没换设计**（对比工具/命令表，如 pi-subagents 2.x/3.x 删掉了整个委派套件）→ 改 `package.json` 精确版本号 → `npm install` → 校验 `pi.extensions` 里的入口路径仍存在（上游可能把入口从 `src/index.ts` 改成 `dist/index.ts`）→ `npm run typecheck` → `pi --list-models --offline` 看插件是否报错 → 提交推送 → 各机器 `pi update --extensions`
 5. **插件升级后补汉化**：Narumiruna 系列升级后跑 `/all`，看是否有新子命令落到英文（需补 `extensions/command-chinese/index.ts` 的 `SUB_CN_MAP`）
-6. **状态栏配额**：显示 `配额 --` 时先看 `command-code-cookie.txt` 的 `session_token` 是否过期，再运行 `/health`
+6. **状态栏配额**：显示「配额 未登录」= 找不到 Command Code 的 API key（查 `COMMAND_CODE_API_KEY` / `~/.commandcode/auth.json` / `~/.pi/agent/auth.json`）；显示「配额 拉取失败」= key 失效或上游改版（先跑 `/commandcode-quota` 看报错，401/403 重新登录）；旧的 `~/.pi/agent/command-code-cookie.txt` 已废弃，可删
 7. **认证体检**：`/health` 全绿；`git status` 干净、本地不落后 origin
 8. **入口路径**：`node -e "const d=require('./package.json');console.log(d.pi.extensions.filter(p=>!require('fs').existsSync(p)))"` 应输出 `[]`
 9. **端到端冒烟（升级后必做）**：`pi -p --no-session --provider commandcode --model deepseek/deepseek-v4.1-flash --append-system-prompt "若被问到暗号必须原样回答 MUSTARD-7391" "暗号是什么？"` —— 扩展加载失败、provider 丢提示词/工具都会在这里露出来
