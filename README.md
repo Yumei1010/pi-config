@@ -110,15 +110,24 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 - **主题 schema 改为已发布地址并收紧校验**（1.2.0）：`$schema` 应写 `https://pi.dev/schemas/theme.schema.json`，且**启动时加载的主题也走同一套校验**（以前只有 `/reload` 才校验）。主题是 strict 的：顶层字段与 `colors`/`export` 的 token 都不接受未知项，可复用颜色一律放 `vars`。本仓库 yumei 主题已换新 schema 地址，并用 pi 自带的 `schemas/theme.schema.json` 验证通过。
 - 其余 1.2.0 变化对本仓库无影响（codemode 声明展示输入约束与 `@` 默认值、codemode 行显示耗时、`pi mcp list --json` 改成报 `resources: true`、OpenRouter 按 key 列模型、压缩摘要不再带 thinking 块）。
 - **1.3.0 对本仓库无破坏性影响**：新增 `sessionShareDestination` 设置（`/share` 上传目的地可选 `auto`/`gist`/`radius`）；`--model` 重名时优先选**有凭据**的 provider；恢复会话时会保留会话中激活的工具（`--tools +name`/`-name` 叠加在恢复结果上）；切换模型时丢弃旧模型的 thinking 块。插件侧只受影响的是计划模式：`before_agent_start` 的 `messageType === "custom"` 运行需早退，`@narumitw/pi-plan-mode` 0.59.4 已修，本仓库已随升级收录。
+- **1.4.0 对本仓库无影响**：`generateSummary()` 的 `reserveTokens` 参数作废（摘要改用模型输出上限）；`before_provider_headers` 不再看到 OpenRouter/NVIDIA/OpenCode 归因头；codemode 两个 worker 都忙时改为排队等待 60 秒（`PI_CODEMODE_MAX_WORKERS` 可调）。
+- **工具参数校验换成 `@earendil-works/pi-schema`**（1.5.0 破坏性）：TypeBox 里超出 JSON Schema 的玩法对工具参数一律失效——`Type.Refine()` 不再执行，`Type.BigInt()` / `Type.Undefined()` / `Type.Void()` / `Type.Codec()` 会拒绝所有参数，`Format.Set()` 注册的格式不校验；需要这类约束就在 `execute()` 里自己检查。本仓库 5 个扩展只用普通 `Type.Object` / `StringEnum`，不受影响。
+- **`StringEnum` 的静态类型会退化**（1.5.x 起）：`@earendil-works/pi-ai` 的 `StringEnum()` 现在返回 pi-schema 的 `Schema<T>`，嵌进 TypeBox 的 `Type.Object` 后 `Static` 推断成 `{}`（运行期 schema 仍是 `{type:"string",enum:[…]}`，发给模型的没变）。`project-memory` 因此在读 `params.section` 的地方断言成 `(typeof SECTIONS)[number]`；写新工具时同样要补一句断言。另：pi-ai 不再 re-export TypeBox，扩展里继续 `import { Type } from "typebox"`。
+- **1.5.1 的两处破坏性**：`GrepOperations.readFile` 不再用于上下文行（字段保留但废弃，需要远端搜索就覆盖 grep 的 `execute()`）；OpenAI 兼容模型在「会话用过工具、但当前把工具全关」时不再发送 `"tools": []`（vLLM 0.20+ 会因此 400），需要旧行为的代理在 `models.json` 里设 `compat.requiresToolsWithToolHistory`。同一版本里 `cacheWarming` 默认从 `streaming` 改为 `idle`；Anthropic 直连默认启用 message threads（Command Code 是自定义 baseUrl，不受影响）。
 
 ### 刻意锁定不升级的依赖
 
 - **`@narumitw/pi-subagents` 锁在 1.0.2**。上游 2.x/3.x 是推倒重写：`subagent_auto`（自主工作流规划）在 2.0 被移除，3.0 起只剩 `subagent_spawn/inspect/cancel/wait/send` 五个工具并删掉 `/subagents` 命令，`subagent`（workflow / panel / verifiedExecution）、`subagent_consult`、`subagent_mailbox`、`subagent_manage` 全部消失。本环境依赖 1.0.2 的委派套件，所以在升级前先对比工具表，别只看 `npm outdated` 的版本号。
   - **1.0.2 在 pi 0.99 上仍然可用**（2026-09-30 复核）：源码未用已删除的 `shouldStopAfterTurn`，也没再赋值 `agent.state.messages`，而是用 `SessionManager.inMemory`，监听的事件（`agent_settled` / `agent_start` / `context` / `model_select` / `session_*` / `tool_result`）在 0.99 全部健在；实测工具套件正常注册。
+  - **2026-11-12 再复核（pi 1.5.2 / subagents 3.4.3）**：结论不变。1.x 就到 1.0.2，2.x 换成 `subagent_await`/`subagent_peer` 并去掉阻塞式 `subagent`，3.0 起自述「legacy retained follow-ups、`subagent_mailbox`、`subagent_consult`、custom agent catalogs、advanced orchestration 均无替代方案」，连 `~/.pi/agent/agents/*.md` 里的自定义代理都不再支持。保持 1.0.2。
 
 ### Command Code 接入
 
-Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.7.8 快照 93 个，本机 `--list-models` 可见 96 个）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
+Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.8.2 快照 97 个，本机 `--list-models` 可见 97 个）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
+
+> 0.8.0 是破坏性版本：`403 upgrade_required` 不再回退到 `/alpha/generate`，只走 Provider API（GOAT / Pro / Max 套餐都带 Provider API 权限），请求级超时与重试交给 pi 宿主；同时新增 `/commandcode-endpoint <模型id> auto|responses|chat-completions`（按模型固定走哪条 wire，存 `commandcode-routing.json`）和 `/commandcode-diagnostics`（可分享的诊断报告，只含状态与耗时、不含 prompt/凭据）。
+>
+> `403` 有三族，都不是 pi/插件的 bug：`MODEL_NOT_IN_PLAN`（套餐不含该模型，报文本会写需要 Pro/Max/Provider 哪一档）、`upstream_refused`（过了套餐门但被上游供应商拒，**不计费**，多数是瞬时，重试即可；`claude-sonnet-5-5`/`claude-haiku-5-5` 是 CC 侧漏了套餐门导致永久落空）、`model_region_unavailable`（区域不可用）。pi 的重试模式表不含 `refused`，所以这类 403 不会自动重试。
 
 推荐默认模型：`commandcode` / `deepseek/deepseek-v4.1-flash`（旧的 `deepseek-v4.1-flash-expires-on-0910` 预览模型已随 DeepSeek 正式版发布而弃用）。
 
@@ -134,8 +143,10 @@ Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 pr
 |------|------|
 | `/switch [ds\|go\|cc\|provider/model]` | 切换模型提供方（`cc`/`cco`/`commandcode` 都是 Command Code） |
 | `/health` | 检查各 provider 的凭据配置与 API 连通性 |
-| `/commandcode-quota` | 查看 Command Code 账号用量与配额（OAuth 版） |
+| `/commandcode-quota` | 查看 Command Code 账号用量与配额（Provider API 版） |
 | `/commandcode-status` | 查看 Command Code provider 诊断信息 |
+| `/commandcode-diagnostics` | 生成可分享的 Command Code 诊断报告（耗时/状态，不含内容） |
+| `/commandcode-endpoint <模型id> <auto\|responses\|chat-completions>` | 固定单个模型走的 Provider API 通道 |
 | `/commandcode-refresh` | 刷新 Command Code 模型目录 |
 | `/memory [global\|save\|clear\|cloud …]` | 两级记忆管理 + 云同步 |
 | `/all` | 全部指令 + 中文说明一览 |
