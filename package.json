@@ -34,17 +34,17 @@
     "node": ">=22.19.0"
   },
   "dependencies": {
-    "@narumitw/pi-btw": "0.63.8",
-    "@narumitw/pi-caffeinate": "0.49.15",
-    "@narumitw/pi-chrome-devtools": "0.54.0",
+    "@narumitw/pi-btw": "0.63.9",
+    "@narumitw/pi-caffeinate": "0.49.16",
+    "@narumitw/pi-chrome-devtools": "0.54.2",
     "@narumitw/pi-lsp": "0.49.12",
-    "@narumitw/pi-plan-mode": "0.60.1",
+    "@narumitw/pi-plan-mode": "0.60.3",
     "@narumitw/pi-retry": "0.31.0",
     "@narumitw/pi-subagents": "1.0.2",
-    "@narumitw/pi-sync": "0.58.1",
+    "@narumitw/pi-sync": "0.65.0",
     "@narumitw/pi-wait-what": "0.13.1",
-    "pi-commandcode-provider": "0.8.2",
-    "pi-web-access": "0.47.0"
+    "pi-commandcode-provider": "0.8.7",
+    "pi-web-access": "0.48.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -53,9 +53,9 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-tui": "1.5.2",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@earendil-works/pi-tui": "1.6.0",
     "@types/node": "^22.10.0",
     "typebox": "1.3.27",
     "typescript": "^5.7.0"
