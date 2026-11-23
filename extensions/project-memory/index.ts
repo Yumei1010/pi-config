@@ -1,5 +1,5 @@
 /**
- * Project Memory v2.1 — 两级记忆知识库（全局 + 项目）+ GitHub 私有仓库云同步
+ * Project Memory v3.0 — 两级记忆知识库（全局 + 项目）+ 条目级检索（RAG）+ GitHub 私有仓库云同步
  *
  * 解决"上下文用满被迫新开会话，新会话要重新熟悉项目"的问题：
  * - 全局记忆：~/.pi/agent/memory.md（跨项目：偏好 / 经验 / 习惯）
@@ -8,7 +8,9 @@
  *   1. 上下文 ≥80% 时自动触发一次记忆保存（无需手动 /memory save）
  *   2. 自动跟踪 edit/write 修改的文件，记录到 .pi/changes.json
  *   3. LLM 在完成里程碑时自主调用 project_memory 工具
- * - 每次请求自动注入：全局记忆 → 项目记忆 → 最近修改文件，新会话直接续上
+ * - 每次请求按当前提问**检索注入**：条目级索引（BM25 + LLM 生成的关键词/摘要）按相关性
+ *   选取条目，作为一条消息注入（不改 system prompt，保住 prompt 缓存）；无命中时退化为
+ *   「每节最新几条」的冷启动摘要。旧的按章节预算整段注入已移除（见 git 历史）
  *
  * 云同步（一个私有仓库存所有项目记忆）：
  * - 仓库布局：global.md + projects/<项目名>/memory.md
@@ -25,46 +27,45 @@
  *   /memory cloud …      云同步子命令
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, getAgentDir, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { execFile } from "node:child_process";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 const PROJECT_MEMORY_FILE = "memory.md";
 const GLOBAL_MEMORY_FILE = "memory.md";
 const CHANGES_FILE = "changes.json";
 
 /**
- * 注入预算：每个章节单独限额 + 总体上限。
+ * 检索注入参数（v3：不再按章节预算整段注入）。
  *
- * 旧实现是「整个文件头部截断 4000 字符」，而 progress 一个章节就会长到 9KB，
- * 结果 todos/files/decisions 永远进不了上下文。现在按章节分配预算、优先注入
- * 决策类信息，日志类章节只取最新的几条。
+ * 旧方案是「按章节上限切行」，progress 长到 9KB 时 todos/decisions/notes 永远进不了上下文。
+ * 现在把记忆拆成条目级检索单元，按当前提问打分取 top-k，预算只限制总量。
  */
-interface SectionBudget {
-  key: string;
-  max: number;
-}
 
-const PROJECT_INJECT_PLAN: readonly SectionBudget[] = [
-  { key: "goal", max: 400 },
-  { key: "todos", max: 700 },
-  { key: "files", max: 500 },
-  { key: "decisions", max: 800 },
-  { key: "progress", max: 800 },
-  { key: "notes", max: 400 },
-  { key: "completed", max: 240 },
-];
-
-/** 项目记忆总体注入上限（按上面顺序累加，超了就只写一行提示） */
-const MAX_PROJECT_INJECT = 3200;
-/** 全局记忆总体注入上限（条目少，一次性全给） */
-const MAX_GLOBAL_INJECT = 900;
-/** 未列入 PLAN 的自定义章节，每个最多给这么多字符 */
-const MAX_CUSTOM_SECTION = 300;
+/** 单次注入的总字符预算（项目 + 全局合计） */
+const INJECT_CHAR_BUDGET = 2200;
+/** 单次注入最多条数 */
+const INJECT_MAX_ITEMS = 14;
+/** 命中分数低于该值视为「没检索到」→ 退化为冷启动摘要 */
+const MIN_RELEVANCE = 1.0;
+/** 冷启动摘要：每个章节最多取几条最新条目 */
+const COLD_START_PER_SECTION = 2;
+/** 冷启动摘要最多条数 */
+const COLD_START_MAX_ITEMS = 10;
+/** 索引文件名（与记忆文件同目录，缓存 LLM 语义索引） */
+const INDEX_FILE = "memory.index.json";
+/** 索引格式版本 */
+const INDEX_VERSION = 3;
+/** 一次语义索引请求最多处理多少条 */
+const ENRICH_BATCH = 40;
+/** 送去生成关键词/摘要的单条文本截断长度 */
+const ENRICH_TEXT_LIMIT = 300;
+/** 语义索引请求超时 */
+const ENRICH_TIMEOUT_MS = 90_000;
 
 /** 记忆文件超过这个大小就在 /memory 与注入尾部提醒压缩 */
 const MEMORY_SIZE_WARN = 12_000;
@@ -191,12 +192,6 @@ async function writeChanges(cwd: string, changes: ChangeRecord[]): Promise<void>
   await writeText(changesPath(cwd), JSON.stringify(changes.slice(0, MAX_CHANGES), null, 2));
 }
 
-/** 全局记忆很小，按同一个渲染器跑，只给单章节一个宽预算 */
-const GLOBAL_INJECT_PLAN: readonly SectionBudget[] = [
-  { key: "notes", max: 900 },
-  { key: "decisions", max: 400 },
-];
-
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** 把内容规范化成可比对的条目（去前缀 - *、压缩空白、小写） */
@@ -314,81 +309,265 @@ function sectionLines(body: string): string[] {
     .filter((line) => line.trim().length > 0);
 }
 
-/** 按字符预算裁剪一段行；返回被省略的行数 */
-function clipLines(lines: readonly string[], max: number): { text: string; omitted: number } {
-  let text = "";
-  let index = 0;
-  for (; index < lines.length; index++) {
-    const line = lines[index];
-    if (text.length + line.length + 1 > max) break;
-    text = text ? `${text}\n${line}` : line;
-  }
-  if (index === 0 && lines.length > 0) {
-    // 第一行就超预算：硬切，至少给一行
-    return { text: `${lines[0].slice(0, Math.max(40, max - 1))}…`, omitted: lines.length - 1 };
-  }
-  return { text, omitted: lines.length - index };
-}
-
 function formatSize(chars: number): string {
   return chars >= 1024 ? `${(chars / 1024).toFixed(1)}KB` : `${chars} 字符`;
 }
 
-/**
- * 把一份记忆渲染成注入用的 Markdown 块。
- *
- * - 已知章节按 PLAN 顺序与各自预算注入，日志类章节只取最新的几条（append 把新条目插在章节开头）
- * - 计划外的自定义章节也保留（每个 `MAX_CUSTOM_SECTION`），不丢用户自建内容
- * - 预算耗尽时不再硬抹，而是列出未注入的章节名，让模型需要时 `operation=read section=…`
- */
-export function renderMemoryBlock(
-  label: string,
-  md: string,
-  plan: readonly SectionBudget[],
-  totalBudget: number,
-): string {
-  const { sections } = parseMemory(md);
-  if (md.trim().length === 0) return "";
-  if (sections.length === 0) {
-    const { text, omitted } = clipLines(sectionLines(md), totalBudget);
-    return `## ${label}\n\n${text}${omitted > 0 ? `\n…（还有 ${omitted} 行未注入）` : ""}`;
+// ── 条目级索引与检索（RAG） ────────────────────────────────────
+
+/** 一条记忆条目（bullet / 独立段落）= 一个检索单元 */
+interface IndexedChunk {
+  id: string;
+  section: string;
+  text: string;
+  /** LLM 生成的关键词（语义索引，提升召回） */
+  kw: string[];
+  /** LLM 生成的一句话摘要 */
+  summary: string;
+  /** 章节内位置：越小越新（append 把新条目插在章节开头） */
+  order: number;
+  enriched: boolean;
+}
+
+interface MemoryIndex {
+  version: number;
+  scope: "global" | "project";
+  sourcePath: string;
+  sourceHash: string;
+  enrichedBy?: string;
+  updatedAt: number;
+  chunks: IndexedChunk[];
+}
+
+/** 稳定短 hash（FNV-1a），用于条目 id 与内容比对 */
+function hashText(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
   }
+  return `${hash.toString(36)}-${text.length.toString(36)}`;
+}
 
-  const byKey = new Map(sections.map((section) => [section.key, section]));
-  const rendered: string[] = [];
-  const notInjected: string[] = [];
-  let used = 0;
+function indexFilePath(memoryFile: string): string {
+  return join(dirname(memoryFile), INDEX_FILE);
+}
 
-  const pushSection = (section: MemorySection, max: number) => {
-    const remaining = totalBudget - used;
-    if (remaining <= 40) {
-      notInjected.push(section.key);
-      return;
+/** 把记忆 Markdown 拆成条目：每行一条（去 bullet 前缀），保留所属章节与章内位置 */
+export function extractChunks(md: string): Array<{ section: string; text: string; order: number }> {
+  const { preamble, sections } = parseMemory(md);
+  const out: Array<{ section: string; text: string; order: number }> = [];
+  const pushBody = (section: string, body: string) => {
+    let order = 0;
+    for (const raw of body.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#") || line.startsWith("```")) continue;
+      const text = line.replace(/^[-*+]\s+/, "").replace(/^\[\s?\]\s*/, "").trim();
+      if (text.length < 2) continue;
+      out.push({ section, text, order: order++ });
     }
-    const lines = sectionLines(section.body);
-    if (lines.length === 0) return; // 空章节不占预算
-    const { text, omitted } = clipLines(lines, Math.min(max, remaining));
-    const tail = omitted > 0 ? `\n…（还有 ${omitted} 行未注入，用 project_memory operation=read section=${section.key} 展开）` : "";
-    const knownTitle = SECTION_TITLES[section.key];
-    const heading = knownTitle ? `${knownTitle} (${section.key})` : section.title;
-    rendered.push(`### ${heading}\n${text}${tail}`);
-    used += text.length + 40;
   };
+  if (preamble.trim()) pushBody("summary", preamble);
+  for (const section of sections) pushBody(section.key, section.body);
+  return out;
+}
 
-  for (const budget of plan) {
-    const section = byKey.get(budget.key);
-    if (section) pushSection(section, budget.max);
+/** 根据当前 Markdown 重建索引；已有的关键词/摘要按条目 id 复用 */
+export function buildIndex(
+  scope: "global" | "project",
+  memoryFile: string,
+  md: string,
+  previous: MemoryIndex | null,
+): MemoryIndex {
+  const prevById = new Map((previous?.chunks ?? []).map((chunk) => [chunk.id, chunk]));
+  const seen = new Set<string>();
+  const chunks: IndexedChunk[] = [];
+  for (const item of extractChunks(md)) {
+    const id = hashText(`${scope}:${item.section}:${normalizeBullet(item.text)}`);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const prev = prevById.get(id);
+    chunks.push({
+      id,
+      section: item.section,
+      text: item.text,
+      kw: prev?.kw ?? [],
+      summary: prev?.summary ?? "",
+      order: item.order,
+      enriched: prev?.enriched ?? false,
+    });
+  }
+  return {
+    version: INDEX_VERSION,
+    scope,
+    sourcePath: memoryFile,
+    sourceHash: hashText(md),
+    enrichedBy: previous?.enrichedBy,
+    updatedAt: Date.now(),
+    chunks,
+  };
+}
+
+async function loadIndex(memoryFile: string): Promise<MemoryIndex | null> {
+  try {
+    const parsed = JSON.parse(await readText(indexFilePath(memoryFile))) as MemoryIndex;
+    if (parsed?.version === INDEX_VERSION && Array.isArray(parsed.chunks)) return parsed;
+  } catch { /* 索引缺失/损坏都按重建处理 */ }
+  return null;
+}
+
+async function saveIndex(memoryFile: string, index: MemoryIndex): Promise<void> {
+  await withFileMutationQueue(indexFilePath(memoryFile), async () => {
+    await writeText(indexFilePath(memoryFile), JSON.stringify({ ...index, updatedAt: Date.now() }));
+  });
+}
+
+/** 停用词：只去纯功能词，不碰业务词 */
+const STOPWORDS = new Set([
+  "the", "a", "an", "of", "to", "and", "or", "is", "are", "was", "were", "be", "been", "in", "on",
+  "for", "with", "this", "that", "it", "as", "at", "by", "from", "i", "you", "we", "do", "does", "did",
+  "的", "了", "是", "在", "和", "与", "或", "请", "帮", "把", "这", "那", "个", "有", "就", "也", "都", "要",
+  "会", "不", "吗", "呢", "吧", "啊", "我", "你", "他", "她", "它", "们", "一下", "一个", "可以", "如何",
+]);
+
+/** 分词：拉丁词整词 + 中文单字与 bigram（无分词器时的通用做法） */
+function tokenize(input: string): string[] {
+  const tokens: string[] = [];
+  for (const match of input.toLowerCase().matchAll(/[a-z0-9_.#/@-]{2,}|[\u4e00-\u9fff]+/g)) {
+    const piece = match[0];
+    if (/^[a-z0-9_.#/@-]+$/.test(piece)) {
+      if (piece.length > 1 && !STOPWORDS.has(piece)) tokens.push(piece);
+      continue;
+    }
+    if (piece.length === 1) {
+      if (!STOPWORDS.has(piece)) tokens.push(piece);
+      continue;
+    }
+    for (let i = 0; i < piece.length - 1; i++) {
+      const bigram = piece.slice(i, i + 2);
+      if (!STOPWORDS.has(bigram)) tokens.push(bigram);
+    }
+  }
+  return tokens;
+}
+
+interface RetrievedChunk {
+  scope: "global" | "project";
+  section: string;
+  text: string;
+  score: number;
+  order: number;
+  summary: string;
+}
+
+/** BM25 打分：原文 ×3、关键词 ×2、摘要 ×2、章节名 ×1；短语命中与新鲜度加权。
+ *  IDF 必须在同一语料（两级记忆合在一起）上算，否则小语料（全局 7 条）的分数会被虚假抬高。
+ */
+export function scoreItems(items: ReadonlyArray<{ scope: "global" | "project"; chunk: IndexedChunk }>, query: string): RetrievedChunk[] {
+  const queryTokens = [...new Set(tokenize(query))].slice(0, 96);
+  if (queryTokens.length === 0 || items.length === 0) return [];
+
+  const docs = items.map(({ scope, chunk }) => {
+    const counts = new Map<string, number>();
+    const add = (tokens: readonly string[], weight: number) => {
+      for (const token of tokens) counts.set(token, (counts.get(token) ?? 0) + weight);
+    };
+    add(tokenize(chunk.text), 3);
+    if (chunk.kw.length > 0) add(tokenize(chunk.kw.join(" ")), 2);
+    if (chunk.summary) add(tokenize(chunk.summary), 2);
+    add(tokenize(SECTION_TITLES[chunk.section] ?? chunk.section), 1);
+    let length = 0;
+    for (const value of counts.values()) length += value;
+    return { scope, chunk, counts, length: length || 1 };
+  });
+
+  const total = docs.length;
+  const avgLength = docs.reduce((sum, doc) => sum + doc.length, 0) / total || 1;
+  const df = new Map<string, number>();
+  for (const doc of docs) {
+    for (const token of queryTokens) if (doc.counts.has(token)) df.set(token, (df.get(token) ?? 0) + 1);
   }
 
-  const planned = new Set(plan.map((budget) => budget.key));
-  for (const section of sections) {
-    if (!planned.has(section.key)) pushSection(section, MAX_CUSTOM_SECTION);
+  const k1 = 1.2;
+  const b = 0.75;
+  const phrase = query.toLowerCase().replace(/\s+/g, " ").trim();
+  const ranked: RetrievedChunk[] = docs.map(({ scope, chunk, counts, length }) => {
+    const base = { scope, section: chunk.section, text: chunk.text, order: chunk.order, summary: chunk.summary };
+    let score = 0;
+    for (const token of queryTokens) {
+      const tf = counts.get(token) ?? 0;
+      if (tf === 0) continue;
+      const n = df.get(token) ?? 0;
+      const idf = Math.log(1 + (total - n + 0.5) / (n + 0.5));
+      score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (length / avgLength))));
+    }
+    if (score === 0) return { ...base, score: 0 };
+    // 整段短语命中：中文长句只靠 bigram 容易漏
+    if (phrase.length >= 4) {
+      const haystack = `${chunk.text} ${chunk.summary} ${chunk.kw.join(" ")}`.toLowerCase();
+      if (haystack.includes(phrase)) score += 3;
+    }
+    // 新鲜度：同章节内越靠前越新
+    score *= 1 + 0.12 / (1 + chunk.order);
+    return { ...base, score };
+  });
+
+  return ranked.filter((item) => item.score > 0).sort((left, right) => right.score - left.score);
+}
+
+/** 单级语料打分（供工具 search 用） */
+export function scoreChunks(
+  scope: "global" | "project",
+  query: string,
+  chunks: readonly IndexedChunk[],
+): RetrievedChunk[] {
+  return scoreItems(chunks.map((chunk) => ({ scope, chunk })), query);
+}
+
+/** 冷启动：提问太短或完全没命中时，每个章节给最新几条，保证新会话仍有全局视野 */
+function coldStartChunks(
+  scope: "global" | "project",
+  chunks: readonly IndexedChunk[],
+): RetrievedChunk[] {
+  const bySection = new Map<string, RetrievedChunk[]>();
+  for (const chunk of chunks) {
+    const bucket = bySection.get(chunk.section) ?? [];
+    bucket.push({ scope, section: chunk.section, text: chunk.text, score: 0, order: chunk.order, summary: chunk.summary });
+    bySection.set(chunk.section, bucket);
   }
+  const picked: RetrievedChunk[] = [];
+  for (const bucket of bySection.values()) {
+    bucket.sort((left, right) => left.order - right.order);
+    picked.push(...bucket.slice(0, COLD_START_PER_SECTION));
+  }
+  return picked.slice(0, COLD_START_MAX_ITEMS);
+}
 
-  const sizeNote = md.length > MEMORY_SIZE_WARN ? `\n记忆文件 ${formatSize(md.length)}，建议 /memory compact 压缩后重新注入。` : "";
-  const skipNote = notInjected.length > 0 ? `\n未注入：${notInjected.join("、")}（project_memory operation=read section=<章节> 按需读取）` : "";
+/** 把命中/冷启动条目渲染成一块要注入的 Markdown */
+function renderRetrieved(query: string, hits: readonly RetrievedChunk[], omitted: number, cold: boolean): string {
+  if (hits.length === 0) return "";
+  const title = cold
+    ? "## 记忆概览（按当前提问未检索到强相关条目，以下为各章节最新几条）"
+    : `## 记忆检索结果（query: ${query.trim().slice(0, 80)}）`;
 
-  return [`## ${label}`, ...rendered, sizeNote + skipNote].filter(Boolean).join("\n\n");
+  const groups: Array<{ scope: "global" | "project"; line: string }> = [];
+  for (const hit of hits) {
+    const section = SECTION_TITLES[hit.section] ?? hit.section;
+    const scope = hit.scope === "global" ? "全局" : "项目";
+    const text = hit.text.replace(/\s+/g, " ").trim();
+    groups.push({ scope: hit.scope, line: `- **${scope} · ${section}**：${text}` });
+  }
+  const projectLines = groups.filter((item) => item.scope === "project").map((item) => item.line);
+  const globalLines = groups.filter((item) => item.scope === "global").map((item) => item.line);
+  const body = [
+    ...(projectLines.length > 0 ? ["### 项目记忆", ...projectLines] : []),
+    ...(globalLines.length > 0 ? ["### 全局记忆（跨项目偏好/经验）", ...globalLines] : []),
+  ];
+  const tail =
+    omitted > 0
+      ? `\n未注入 ${omitted} 条相关度较低的条目：需要更多时用 project_memory operation=search query=… 检索，或用 operation=read section=<章节> 展开。`
+      : "";
+  return [title, ...body].join("\n") + tail;
 }
 
 /** 单章节读取（避免 read 把 20KB 文件整个塞回上下文） */
@@ -400,6 +579,183 @@ export function readSection(md: string, section: string): string {
     return `没有章节 "${section}"。现有章节：${names}`;
   }
   return `${SECTION_TITLES[wanted.key] ?? wanted.title}（${formatSize(wanted.body.length)}）\n\n${wanted.body.trim()}`;
+}
+
+// ── 检索入口：读记忆 → 建索引 → 打分 → 预算内取 top-k ────────
+
+interface ScopeView {
+  file: string;
+  md: string;
+  index: MemoryIndex;
+}
+
+async function loadScopeView(cwd: string, scope: "global" | "project"): Promise<ScopeView | null> {
+  const file = scope === "global" ? globalMemoryPath() : projectMemoryPath(cwd);
+  const md = await readText(file);
+  if (!md.trim()) return null;
+  const index = buildIndex(scope, file, md, await loadIndex(file));
+  return { file, md, index };
+}
+
+interface RetrievalResult {
+  block: string;
+  hits: RetrievedChunk[];
+  pending: number;
+  cold: boolean;
+}
+
+/** 按提问检索两级记忆，并把选中条目限在总字符预算内 */
+export async function retrieveMemories(cwd: string, query: string, maxItems = INJECT_MAX_ITEMS): Promise<RetrievalResult> {
+  const views = await Promise.all([loadScopeView(cwd, "project"), loadScopeView(cwd, "global")]);
+  const available = views.filter((view): view is ScopeView => view !== null);
+  if (available.length === 0) return { block: "", hits: [], pending: 0, cold: false };
+
+  const pending = available.reduce(
+    (sum, view) => sum + view.index.chunks.filter((chunk) => !chunk.enriched).length,
+    0,
+  );
+
+  const scored = scoreItems(
+    available.flatMap((view) => view.index.chunks.map((chunk) => ({ scope: view.index.scope, chunk }))),
+    query,
+  );
+
+  const strong = scored.filter((hit) => hit.score >= MIN_RELEVANCE);
+  // 极短/泛提问（“继续”“ok”“下一步”）除了可能存在的命中，再补上每节最新条目，避免新会话看不见全局状态
+  const compactQuery = query.trim().toLowerCase();
+  const genericQuery =
+    compactQuery.length === 0 ||
+    /^(继续|接下来|下一步|接着|继续吧|go on|continue|next|proceed|ok|okay|好|可以)$/.test(compactQuery);
+  const cold = strong.length === 0;
+  const fallback = genericQuery ? available.flatMap((view) => coldStartChunks(view.index.scope, view.index.chunks)) : [];
+  const pool = cold ? fallback : [...strong, ...fallback];
+
+  const hits: RetrievedChunk[] = [];
+  const seenText = new Set<string>();
+  let used = 0;
+  for (const hit of pool) {
+    const key = normalizeBullet(hit.text);
+    if (seenText.has(key)) continue;
+    const cost = hit.text.length + 32;
+    if (hits.length >= maxItems || used + cost > INJECT_CHAR_BUDGET) continue;
+    seenText.add(key);
+    hits.push(hit);
+    used += cost;
+  }
+
+  const omitted = Math.max(0, pool.length - hits.length);
+  return { block: renderRetrieved(query, hits, omitted, cold), hits, pending, cold };
+}
+
+// ── LLM 语义索引：给每条记忆生成关键词 + 一句话摘要（一次写入一次成本） ──
+
+function parseEnrichment(raw: string): Map<string, { kw: string[]; summary: string }> {
+  const out = new Map<string, { kw: string[]; summary: string }>();
+  const start = raw.indexOf("[");
+  const end = raw.lastIndexOf("]");
+  if (start < 0 || end <= start) return out;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start, end + 1));
+  } catch {
+    return out;
+  }
+  if (!Array.isArray(parsed)) return out;
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const id = typeof record.id === "string" ? record.id : "";
+    if (!id) continue;
+    const kwRaw = record.kw ?? record.keywords ?? "";
+    const kw = Array.isArray(kwRaw)
+      ? kwRaw.map((value) => String(value).trim()).filter(Boolean)
+      : String(kwRaw)
+          .split(/[,，;；|\/]/)
+          .map((value) => value.trim())
+          .filter(Boolean);
+    const summary = typeof record.summary === "string" ? record.summary.trim() : typeof record.s === "string" ? record.s.trim() : "";
+    out.set(id, { kw: kw.slice(0, 6), summary: summary.slice(0, 120) });
+  }
+  return out;
+}
+
+/**
+ * 给索引里还没语义化的条目生成关键词 + 摘要。
+ *
+ * 用当前会话模型（ctx.modelRegistry.complete），一批最多 ENRICH_BATCH 条；失败只是降级为
+ * 纯文本检索，不影响记忆写入。返回处理条数与错误信息。
+ */
+async function enrichPending(
+  ctx: ExtensionContext,
+  cwd: string,
+  options: { scope?: "global" | "project"; maxBatches?: number; force?: boolean } = {},
+): Promise<{ enriched: number; pending: number; error?: string }> {
+  const model = ctx.model;
+  if (!model) return { enriched: 0, pending: 0, error: "当前会话没有可用模型，跳过语义索引" };
+  const scopes: Array<"global" | "project"> = options.scope ? [options.scope] : ["project", "global"];
+  const maxBatches = options.maxBatches ?? 1;
+  let enriched = 0;
+  let pending = 0;
+
+  for (const scope of scopes) {
+    const view = await loadScopeView(cwd, scope);
+    if (!view) continue;
+    for (let batch = 0; batch < maxBatches; batch++) {
+      const todo = (options.force ? view.index.chunks : view.index.chunks.filter((chunk) => !chunk.enriched)).slice(
+        0,
+        ENRICH_BATCH,
+      );
+      if (todo.length === 0) break;
+
+      const payload = todo
+        .map((chunk) => `${chunk.id}\t${chunk.section}\t${chunk.text.slice(0, ENRICH_TEXT_LIMIT)}`)
+        .join("\n");
+      const prompt = [
+        "你在为一个「编码助手的记忆库」建立语义检索索引。下面是若干条记忆条目，每行格式：id<TAB>章节<TAB>正文。",
+        "请给每条生成：(1) 3-5 个检索关键词，中英文混合，包含同义词/缩写/相关技术名词；(2) 一句不超过 20 字的摘要。",
+        '只输出 JSON 数组，形如 [{"id":"原样返回","kw":["词1","词2"],"summary":"摘要"}]，不要解释、不要代码块。',
+        "",
+        payload,
+      ].join("\n");
+
+      let text = "";
+      try {
+        const message = await ctx.modelRegistry.complete(
+          model,
+          { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
+          { signal: AbortSignal.timeout(ENRICH_TIMEOUT_MS) },
+        );
+        text = message.content
+          .filter((part): part is { type: "text"; text: string } => part.type === "text")
+          .map((part) => part.text)
+          .join("\n");
+      } catch (error) {
+        return { enriched, pending, error: `语义索引请求失败：${error instanceof Error ? error.message : String(error)}` };
+      }
+
+      const updates = parseEnrichment(text);
+      if (updates.size === 0) return { enriched, pending, error: "语义索引响应无法解析（已降级为纯文本检索）" };
+
+      // 请求期间记忆可能被改：按最新内容重建，只把命中 id 的关键词/摘要并回去
+      const freshMd = await readText(view.file);
+      const fresh = buildIndex(scope, view.file, freshMd, view.index);
+      for (const chunk of fresh.chunks) {
+        const update = updates.get(chunk.id);
+        if (!update) continue;
+        chunk.kw = update.kw;
+        chunk.summary = update.summary;
+        chunk.enriched = true;
+        enriched += 1;
+      }
+      fresh.enrichedBy = `${model.provider}/${model.id}`;
+      await saveIndex(view.file, fresh);
+      view.index = fresh;
+      if (todo.length < ENRICH_BATCH) break;
+    }
+    pending += view.index.chunks.filter((chunk) => !chunk.enriched).length;
+  }
+
+  return { enriched, pending };
 }
 
 // ── 云同步：GitHub 私有仓库记忆仓库 ────────────────────────
@@ -569,26 +925,37 @@ export default function (pi: ExtensionAPI) {
   let lastAutoSync = 0;
   // 本会话内跟踪的最近修改文件
   const sessionChanges = new Map<string, { tool: string; timestamp: number }>();
+  // 本会话上一次注入的检索结果 hash（内容相同就不重复注入，避免刷 token）
+  let lastInjectedHash = "";
+  // 语义索引后台维护的互斥标记
+  let enriching = false;
 
-  pi.on("session_start", (_event, _ctx) => {
+  /** 后台补语义索引：不阻塞主流程，失败静默降级 */
+  const scheduleEnrich = (ctx: ExtensionContext) => {
+    if (enriching) return;
+    enriching = true;
+    void enrichPending(ctx, ctx.cwd, { maxBatches: 1 })
+      .catch(() => undefined)
+      .finally(() => {
+        enriching = false;
+      });
+  };
+
+  pi.on("session_start", (_event, ctx) => {
     warnBand = 0;
     sessionChanges.clear();
+    lastInjectedHash = "";
+    scheduleEnrich(ctx);
   });
 
-  // ── 自动注入：全局记忆 → 项目记忆 → 最近修改文件 ────────────
+  // ── 按当前提问检索式注入（条目级 RAG；不动 system prompt 以保住 prompt 缓存） ──
   pi.on("before_agent_start", async (event, ctx) => {
-    const [globalMemory, projectMemory] = await Promise.all([
-      readText(globalMemoryPath()),
-      readText(projectMemoryPath(ctx.cwd)),
-    ]);
+    const query = event.messageType === "user" ? event.prompt : "";
+    const retrieval = await retrieveMemories(ctx.cwd, query);
 
     const parts: string[] = [];
-    if (globalMemory.trim()) {
-      parts.push(renderMemoryBlock("全局记忆（跨项目长期偏好与经验）", globalMemory.trim(), GLOBAL_INJECT_PLAN, MAX_GLOBAL_INJECT));
-    }
-    if (projectMemory.trim()) {
-      parts.push(renderMemoryBlock("项目记忆（本项目状态，多会话共享）", projectMemory.trim(), PROJECT_INJECT_PLAN, MAX_PROJECT_INJECT));
-    }
+    if (retrieval.block) parts.push(retrieval.block);
+
     const changes = await readChanges(ctx.cwd);
     if (changes.length > 0) {
       const lines = changes
@@ -597,16 +964,22 @@ export default function (pi: ExtensionAPI) {
       parts.push(`## 最近修改的文件（自动跟踪）\n\n${lines.join("\n")}`);
     }
 
-    const knowledge =
-      parts.length > 0
-        ? parts.join("\n\n---\n\n")
-        : "（当前无记忆。若用户要求继续之前的工作或保存项目状态，请使用 project_memory 工具。可用 scope=global 保存跨项目偏好，scope=project 保存本项目状态。）";
+    if (parts.length === 0) {
+      const hint =
+        "（当前无记忆：可用 project_memory 保存项目状态与跨项目经验，写入后后续提问会按相关性自动检索注入。）";
+      if (lastInjectedHash === hint) return;
+      lastInjectedHash = hint;
+      return { message: { customType: "project-memory", content: hint, display: false } };
+    }
 
-    return {
-      systemPrompt:
-        event.systemPrompt +
-        `\n\n## 记忆知识库（新会话据此继续之前的工作；更新记忆请使用 project_memory 工具）\n\n${knowledge}`,
-    };
+    const footer =
+      "\n\n（以上为按当前提问从记忆库检索出的条目；需要其它部分用 project_memory operation=search query=… 或 operation=read section=<章节>。）";
+    const content = parts.join("\n\n") + footer;
+    const hash = hashText(content);
+    if (hash === lastInjectedHash) return;
+    lastInjectedHash = hash;
+
+    return { message: { customType: "project-memory", content, display: false } };
   });
 
   // ── LLM 工具：project_memory（支持 global / project 两级） ──
@@ -614,23 +987,24 @@ export default function (pi: ExtensionAPI) {
     name: "project_memory",
     label: "Memory",
     description:
-      "读取、追加、重写或清空记忆。记忆分两级：scope=global 为跨项目全局记忆（长期偏好、经验、习惯，存 ~/.pi/agent/memory.md）；scope=project 为当前项目记忆（目标/进度/决策/待办/关键文件，存 .pi/memory.md，同项目多会话共享）。" +
+      "读取/检索/追加/重写或清空记忆。记忆分两级：scope=global 为跨项目全局记忆（长期偏好、经验、习惯，存 ~/.pi/agent/memory.md）；scope=project 为当前项目记忆（目标/进度/决策/待办/关键文件，存 .pi/memory.md，同项目多会话共享）。" +
+      "每次提问已按相关性自动检索注入部分条目；search 用关键词主动找更多，read 取单个章节全文，index 重建语义索引（关键词 + 摘要）。" +
       "章节：goal(目标) progress(当前任务) completed(已完成) decisions(决策) todos(待办) files(关键文件) notes(备注)。" +
-      "read 带 section 只返回该章节；append 会自动跳过与已有条目重复的内容。" +
-      "在以下情况使用：完成重要里程碑、上下文接近上限、用户要求记住或保存进度、新会话需要回顾之前的工作。",
-    promptSnippet: "跨会话读取/保存记忆（全局偏好 + 项目目标/进度/决策/待办）",
+      "append 会自动跳过与已有条目完全重复的内容。",
+    promptSnippet: "跨会话检索/保存记忆（按相关性检索；全局偏好 + 项目目标/进度/决策/待办）",
     promptGuidelines: [
+      "Injected memory is retrieval-based: only the entries relevant to the current question are shown. When you need different memory, call operation=search with concrete keywords (not a full sentence) or operation=read with a section name; never assume the injected subset is the whole memory.",
       "Use project_memory to save important project state (goals, progress, decisions, todos, key files) when completing a milestone, when the context is nearly full, or when the user asks to remember or save progress. Use scope=project for project state; use scope=global for cross-project preferences, reusable techniques, and coding habits.",
       "Use operation=append to add a few bullets to an existing section (identical bullets are skipped automatically); use operation=rewrite to replace the whole memory with a fresh snapshot (structure: 目标/当前任务/已完成/决策/待办/关键文件/备注). Keep rewrites compact: progress 3-5 open items, completed milestones only, whole file under ~3500 characters.",
-      "The injected memory shows only the newest part of each section. When you need details that were clipped, call operation=read with a section (goal/progress/completed/decisions/todos/files/notes) instead of reading the whole file.",
     ],
     parameters: Type.Object({
-      operation: StringEnum(["read", "append", "rewrite", "clear"] as const, {
-        description: "read=读取记忆（可配合 section 只读一节）；append=向某 section 追加要点；rewrite=整体重写记忆；clear=清空记忆",
+      operation: StringEnum(["read", "search", "index", "append", "rewrite", "clear"] as const, {
+        description:
+          "read=读取记忆（带 section 取单节，不带则返回概览）；search=按 query 检索条目；index=重建/补齐语义索引；append=向某 section 追加要点；rewrite=整体重写记忆；clear=清空记忆",
       }),
       scope: Type.Optional(
-        StringEnum(["global", "project"] as const, {
-          description: "global=跨项目全局记忆；project=当前项目记忆（默认）",
+        StringEnum(["global", "project", "all"] as const, {
+          description: "global=跨项目全局记忆；project=当前项目记忆（默认）；all=两级都算（search/index 可用）",
         }),
       ),
       section: Type.Optional(
@@ -638,13 +1012,60 @@ export default function (pi: ExtensionAPI) {
           description: "章节：goal/progress/completed/decisions/todos/files/notes。append 时必填，read 时可选（只返回该章节）",
         }),
       ),
+      query: Type.Optional(
+        Type.String({ description: "search 的检索词（关键词优于长句，可中英混排）" }),
+      ),
       content: Type.Optional(
         Type.String({ description: "要写入的内容：append 时为纯文本要点（每行一条）；rewrite 时为完整 Markdown 记忆" }),
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const isGlobal = params.scope === "global";
+      const isAll = params.scope === "all";
       const file = isGlobal ? globalMemoryPath() : projectMemoryPath(ctx.cwd);
+
+      if (params.operation === "search") {
+        const query = params.query?.trim() ?? "";
+        if (!query) {
+          return { content: [{ type: "text", text: "search 需要提供 query（关键词，如 “BM25 索引” 或 “memory index”）。" }], details: {} };
+        }
+        const scoped: Array<"global" | "project"> = isAll || !params.scope ? ["project", "global"] : [isGlobal ? "global" : "project"];
+        const views = (await Promise.all(scoped.map((scope) => loadScopeView(ctx.cwd, scope)))).filter(
+          (view): view is ScopeView => view !== null,
+        );
+        const hits = views
+          .flatMap((view) => scoreChunks(view.index.scope, query, view.index.chunks))
+          .sort((left, right) => right.score - left.score)
+          .slice(0, 12);
+        if (hits.length === 0) {
+          return {
+            content: [{ type: "text", text: `没有命中 “${query}” 的条目。（换个关键词，或 operation=read 看章节概览）` }],
+            details: { query, hits: 0 },
+          };
+        }
+        const lines = hits.map((hit, index) => {
+          const scope = hit.scope === "global" ? "全局" : "项目";
+          const section = SECTION_TITLES[hit.section] ?? hit.section;
+          return `${index + 1}. [${scope}/${section}] ${hit.text}`;
+        });
+        return {
+          content: [{ type: "text", text: `检索 “${query}”（${hits.length} 条）：\n\n${lines.join("\n")}` }],
+          details: { query, hits: hits.length },
+        };
+      }
+
+      if (params.operation === "index") {
+        const scopes: Array<"global" | "project"> = isAll || !params.scope ? ["project", "global"] : [isGlobal ? "global" : "project"];
+        const results: string[] = [];
+        for (const scope of scopes) {
+          const result = await enrichPending(ctx, ctx.cwd, { scope, maxBatches: 3 });
+          results.push(
+            `${scope === "global" ? "全局" : "项目"}：本次语义化 ${result.enriched} 条，仍待处理 ${result.pending} 条` +
+              (result.error ? `（${result.error}）` : ""),
+          );
+        }
+        return { content: [{ type: "text", text: results.join("\n") }], details: { scopes } };
+      }
 
       return withFileMutationQueue(file, async () => {
         const current = await readText(file);
@@ -658,19 +1079,33 @@ export default function (pi: ExtensionAPI) {
                 details: { scope: isGlobal ? "global" : "project", section },
               };
             }
-            const summary = current.trim()
-              ? `（${formatSize(current.length)}）`
-              : "";
+            if (!current.trim()) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `（${isGlobal ? "全局" : "项目"}记忆为空）\n\n可用 operation=append/rewrite 保存，例如：\n` + MEMORY_TEMPLATE,
+                  },
+                ],
+                details: { scope: isGlobal ? "global" : "project", length: 0 },
+              };
+            }
+            // 概览：不再把整份 20KB 文件塞回上下文
+            const index = buildIndex(isGlobal ? "global" : "project", file, current, await loadIndex(file));
+            const { sections } = parseMemory(current);
+            const enriched = index.chunks.filter((chunk) => chunk.enriched).length;
+            const lines = [
+              `${isGlobal ? "全局" : "项目"}记忆 ${formatSize(current.length)}：共 ${index.chunks.length} 条，已语义化 ${enriched} 条`,
+              ...sections.map((section) => {
+                const count = sectionLines(section.body).filter((line) => line.trim().startsWith("-")).length;
+                return `· ${SECTION_TITLES[section.key] ?? section.title}（${section.key}）：${formatSize(section.body.length)}，${count} 条`;
+              }),
+              "",
+              "取单节全文：operation=read section=<章节>；按相关性找条目：operation=search query=<关键词>",
+            ];
             return {
-              content: [
-                {
-                  type: "text",
-                  text: current.trim()
-                    ? `${summary}\n\n${current}`
-                    : `（${isGlobal ? "全局" : "项目"}记忆为空）\n\n可用 operation=append/rewrite 保存，例如：\n` + MEMORY_TEMPLATE,
-                },
-              ],
-              details: { scope: isGlobal ? "global" : "project", length: current.length },
+              content: [{ type: "text", text: lines.join("\n") }],
+              details: { scope: isGlobal ? "global" : "project", length: current.length, chunks: index.chunks.length, enriched },
             };
           }
           case "append": {
@@ -692,6 +1127,7 @@ export default function (pi: ExtensionAPI) {
               };
             }
             await writeText(file, next);
+            scheduleEnrich(ctx);
             return {
               content: [
                 {
@@ -710,6 +1146,7 @@ export default function (pi: ExtensionAPI) {
               return { content: [{ type: "text", text: "rewrite 需要提供 content（完整的新记忆内容）。" }], details: {} };
             }
             await writeText(file, content);
+            scheduleEnrich(ctx);
             return {
               content: [{ type: "text", text: `${isGlobal ? "全局" : "项目"}记忆已整体更新（${content.length} 字符）。` }],
               details: { scope: isGlobal ? "global" : "project", length: content.length },
@@ -717,6 +1154,7 @@ export default function (pi: ExtensionAPI) {
           }
           case "clear": {
             await writeText(file, "");
+            lastInjectedHash = "";
             return { content: [{ type: "text", text: `${isGlobal ? "全局" : "项目"}记忆已清空。` }], details: {} };
           }
           default:
@@ -750,6 +1188,9 @@ export default function (pi: ExtensionAPI) {
       await writeChanges(ctx.cwd, merged);
       sessionChanges.clear();
     }
+
+    // 空闲时补语义索引（新增条目还只有纯文本，先能检索，再补关键词/摘要）
+    scheduleEnrich(ctx);
 
     // ── 自动推送（autoSync 开启时，记忆变化后节流同步） ────
     try {
@@ -800,13 +1241,50 @@ export default function (pi: ExtensionAPI) {
 
   // ── /memory 命令 ──────────────────────────────────────────
   pi.registerCommand("memory", {
-    description: "记忆：/memory 概览 · global 全局 · save 保存 · compact 压缩 · clear 清空 · cloud 云同步",
+    description: "记忆：/memory 概览 · search 检索 · index 重建语义索引 · global 全局 · save 保存 · compact 压缩 · clear 清空 · cloud 云同步",
     getArgumentCompletions: (prefix) => {
-      const words = ["global", "save", "compact", "clear", "clear-global", "cloud", "cloud set", "cloud push", "cloud pull", "cloud status", "cloud on", "cloud off"];
+      const words = ["global", "search", "index", "save", "compact", "clear", "clear-global", "cloud", "cloud set", "cloud push", "cloud pull", "cloud status", "cloud on", "cloud off"];
       return words.filter((w) => w.startsWith(prefix)).map((w) => ({ value: w, label: w }));
     },
     handler: async (args, ctx) => {
       const arg = args.trim();
+
+      // ── 检索：手动用关键词找条目（自动注入只给最相关的几条） ──
+      if (arg === "search" || arg.startsWith("search ")) {
+        const query = arg.slice("search".length).trim();
+        if (!query) {
+          ctx.ui.notify("用法：/memory search <关键词>，例如 /memory search BM25 索引", "info");
+          return;
+        }
+        const retrieval = await retrieveMemories(ctx.cwd, query, 10);
+        if (retrieval.hits.length === 0) {
+          ctx.ui.notify(`没有命中 “${query}” 的条目。`, "info");
+          return;
+        }
+        const lines = retrieval.hits.map((hit) => {
+          const scope = hit.scope === "global" ? "全局" : "项目";
+          const section = SECTION_TITLES[hit.section] ?? hit.section;
+          return `· [${scope}/${section}] ${hit.text}`;
+        });
+        ctx.ui.notify([`检索 “${query}”（${lines.length} 条）：`, ...lines].join("\n").slice(0, 3000), "info");
+        return;
+      }
+
+      // ── 语义索引：给尚未语义化的条目补关键词 + 摘要 ──
+      if (arg === "index" || arg === "index force") {
+        const force = arg === "index force";
+        ctx.ui.notify(force ? "正在重建全部条目的语义索引…" : "正在补未语义化的记忆条目…", "info");
+        const results: string[] = [];
+        for (const scope of ["project", "global"] as const) {
+          const result = await enrichPending(ctx, ctx.cwd, { scope, maxBatches: force ? 8 : 3, force });
+          results.push(
+            `${scope === "global" ? "全局" : "项目"}：本次语义化 ${result.enriched} 条，待处理 ${result.pending} 条` +
+              (result.error ? `（${result.error}）` : ""),
+          );
+        }
+        ctx.ui.notify(`语义索引已更新\n${results.join("\n")}\n（索引缓存：.pi/memory.index.json / ~/.pi/agent/memory.index.json）`, "info");
+        return;
+      }
 
       // ── 云同步子命令 ──────────────────────────────────────
       if (arg.startsWith("cloud")) {
@@ -919,15 +1397,20 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      const index = buildIndex(isGlobal ? "global" : "project", file, memory, await loadIndex(file));
+      const enriched = index.chunks.filter((chunk) => chunk.enriched).length;
       const lines = [
         `${isGlobal ? "全局" : "项目"}记忆：${file}`,
         `总大小 ${formatSize(memory.length)}${memory.length > MEMORY_SIZE_WARN ? "  ⚠ 偏大，建议 /memory compact" : ""}`,
+        `检索索引：${index.chunks.length} 条条目，已语义化 ${enriched} 条（未语义化的先靠纯文本检索）`,
         "",
         ...sections.map((section) => {
           const count = sectionLines(section.body).filter((line) => line.trim().startsWith("-")).length;
           return `· ${SECTION_TITLES[section.key] ?? section.title}（${section.key}）：${formatSize(section.body.length)}，${count} 条`;
         }),
         "",
+        "按关键词检索：/memory search <关键词>",
+        "补齐语义索引：/memory index（force 全量重建）",
         "展开单节：/memory goal|progress|completed|decisions|todos|files|notes",
         "压缩：/memory compact（AI 重写为紧凑快照）",
       ];
