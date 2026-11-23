@@ -1,6 +1,6 @@
 # minimal-statusline
 
-极简多彩状态栏——模型、上下文、Token、费用、缓存命中率、订阅配额一目了然。
+极简多彩状态栏——模型、上下文、Token、费用、缓存命中率一目了然。
 
 ## 显示项
 
@@ -11,47 +11,29 @@
 | `s3` | 累计输入 tokens |
 | `s4` | 累计输出 tokens |
 | `s5` | 缓存命中率（最新消息瞬时值） |
-| `s6` | 会话费用（provider 真实计费，美元） |
-| `s7` | **订阅配额**（仅订阅制 provider 显示）：5h / 周 / 月 百分比 |
+| `s6` | 会话费用（provider 真实计费，美元；0 时不显示） |
 
-## 订阅配额（s7）
+## 数据口径
 
-当当前模型属于**订阅制 provider** 时显示配额使用百分比：
+与内置 footer 完全一致（对齐 `dist/modes/interactive/components/footer.js`）：
 
-- **Command Code**（provider id `commandcode`，兼容 `command-code`）
-  - 数据源：Provider API 的 alpha 端点，`Authorization: Bearer <API key>`
-    - `GET /alpha/whoami` → 组织账号取 `org.id`（个人账号 `org` 为 `null`，省略 `orgId` 参数）
-    - `GET /alpha/billing/credits[?orgId=]` → `windowLimits.fiveHour` / `windowLimits.weekly` 的 `used`/`cap`，以及 `credits.monthlyCredits`（本月剩余）
-    - `GET /alpha/usage/summary[?orgId=]` → 本计费周期 `totalCost`（本月已用）
-  - `5h` / `周` = used ÷ cap
-  - `月` = 本周期已用 ÷（已用 + 剩余）：**不写死套餐价目表**，所以 GO（$10）、GOAT（$70）到 Ultra（$300）都算得对，中途加购 credits 也不会算错
-- **OpenCode Go**（`opencode-go`）：从官方 `GET https://opencode.ai/zen/go/v1/usage` 拉取
-  - `5h` = 5小时滚动窗口用量
-  - `周` = 每周窗口用量
-  - `月` = 每月窗口用量
+- 统计范围：`getEntries()` 里所有 assistant 消息、带 `usage` 的 toolResult 消息、`branch_summary` / `compaction` 条目
+- 费用：provider 返回的真实 `usage.cost.total`（美元），不硬编码模型价格
+- 缓存命中率：**最新一条** assistant 消息的 `cacheRead / (input + cacheRead + cacheWrite)`
+- 格式化：≥10k 取整，<10k 保留一位小数
 
-数据缓存在内存 30s（每个 provider 独立 TTL，切换 provider 不会读到另一家的值），每次 `agent_end` 后强制刷新。
+刷新时机：`session_start` 与每次 `agent_end` 全量重扫（此时消息已落盘到 sessionManager，结果与内置 footer 对齐）。
 
-色阶：>90% 红 / >75% 橙 / >50% 灰 / >20% 绿 / 其余暗。
+## 为什么不显示订阅配额
 
-### 状态含义
+2026-11 起把 `s7`（Command Code / OpenCode Go 的 5h·周·月百分比）整段移除了。原因：
 
-| s7 文案 | 含义 | 处理 |
-|---------|------|------|
-| `5h 26% 周 78% 月 66%` | 正常 | — |
-| `配额 未登录` | 找不到 Command Code 的 API key | 检查下面的凭据来源，或 `pi /login` 选 Command Code |
-| `配额 拉取失败` | 有 key，但请求失败 / key 失效 / 上游返回结构变了 | `/commandcode-quota` 看详细报错；401/403 需重新登录 |
-| `配额 --` | 端点是通的，但账号没有任何窗口数据（例如纯按量付费） | — |
+- Command Code 的 alpha 配额端点（`/alpha/billing/credits`、`/alpha/usage/summary`）结构反复变动，Cookie 方案在 2026-10 彻底失效，改 Bearer key 之后仍时不时改字段，状态栏经常只能显示「配额 --」或「拉取失败」
+- 状态栏每 30s 一次后台请求换来的信息，用 `/commandcode-quota` 一次看全（含套餐名、credits、5h/周窗口、API key 名）
 
-## 配置
+要看配额就用：
 
-- **Command Code**：API key 查找顺序与 `pi-commandcode-provider` 一致
-  1. `COMMAND_CODE_API_KEY` / `COMMANDCODE_API_KEY` 环境变量
-  2. `~/.commandcode/auth.json`（官方 CLI）
-  3. `~/.pi/agent/auth.json`
-  4. `~/.omp/agent/auth.json`
-
-  条目名 `commandcode` 或 `command-code` 都认，shape 支持 `{"type":"api","key":…}`、`{"type":"oauth","access":…}`、裸字符串。
-
-  > 旧版（≤2026-10）走 `api.commandcode.ai/internal/billing/*` + 浏览器 Cookie（`~/.pi/agent/command-code-cookie.txt`）。该端点现在一律返回 401 `UNAUTHORIZED`，Cookie 过期/失效后表现为状态栏永远显示「配额 --」。如果本机还留着这个文件，可以删掉。
-- **OpenCode Go**：auth.json 的 `opencode-go` 条目（API key）——已配置则自动生效
+```
+/commandcode-quota      # Command Code 官方用量看板（provider 扩展自带）
+/session                # 当前会话成本/Token 统计
+```
