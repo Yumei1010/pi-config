@@ -1,6 +1,6 @@
 # Pi 开发环境配置
 
-本仓库是一个 **pi package**：6 个自定义插件 + 11 个依赖插件捆绑发布，一条命令在新电脑上复刻完整 Pi 编码助手配置。
+本仓库是一个 **pi package**：6 个自定义插件 + 10 个依赖插件捆绑发布，一条命令在新电脑上复刻完整 Pi 编码助手配置。
 
 ## 安装
 
@@ -52,7 +52,7 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 
 ## 捆绑依赖插件
 
-- 9 个 Narumiruna 插件：plan-mode / subagents / lsp / chrome-devtools / retry / sync / btw / caffeinate / wait-what
+- 8 个 Narumiruna 插件：plan-mode / subagents / lsp / chrome-devtools / retry / btw / caffeinate / wait-what
 - pi-web-access（含动态工具激活，见下）
 - pi-commandcode-provider（Command Code 的 provider，见下方「Command Code 接入」）
 
@@ -69,8 +69,9 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 | `@narumitw/pi-google-genai` | 3 个工具 0 次调用；无 `pi-google-genai.json` / `GEMINI_API_KEY` → 不可用 |
 | `@narumitw/pi-github-pr` | 全历史 0 次调用（命令型，无上下文开销，但也不维护了） |
 | `pi-mcp-adapter` | `mcp`/`mcpScript` 全历史 **1 次**调用；从未配过 MCP 服务器；pi 0.99 内置 `/mcp` + `mcp.json` 已覆盖普通用法（连带 `mcp-scripting` skill 一并移除） |
+| `@narumitw/pi-sync` | 本机从未配置同步（无 `~/.pi/agent/pi-sync.json`），却每次会话启动刷 `pi-sync recovery required: Synchronization engine host is not configured.`：0.65.0 的 daemon 引擎宿主是**模块级单例**（`dist/daemon/dist/engine/host.js` 的 `let host`），而 pi 用 `createJiti(..., { moduleCache: false })` 加载扩展，同一 `.js` 被再次 import 会重新求值 ⇒ 工厂配置的实例 #1 与后续动态 chunk 拿到的实例 #2 不是同一个，`engineHost()` 直接抛错（已用 pi 的 jiti 配置实测复现：同一进程内 `host.js` 被执行 3 次、第二个实例 `getEngineRoot()` 抛该错） |
 
-保留：chrome-devtools（26 次）、web-access（42 次）、subagents（21 次）、lsp（2 次，按需）、plan-mode（83 条 `plan-mode-state` 条目 ⇒ 在用）、btw / wait-what / sync / retry / caffeinate（命令或事件型，无法测量且无每轮开销）。
+保留：chrome-devtools（26 次）、web-access（42 次）、subagents（21 次）、lsp（2 次，按需）、plan-mode（83 条 `plan-mode-state` 条目 ⇒ 在用）、btw / wait-what / retry / caffeinate（命令或事件型，无法测量且无每轮开销）。
 
 ### 与 pi 内置能力的重叠
 
@@ -79,7 +80,7 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 - **内置 MCP 已能代替 pi-mcp-adapter**：配 `~/.pi/agent/mcp.json`（或项目 `.pi/mcp.json`）后用 `/mcp` 管理、`pi mcp add|remove|list|login|logout` 命令行管理；服务器工具暴露成 `mcp__<server>__<tool>`，可用 `exposure` 控制何时进上下文，需要批量调用时用内置 codemode。上游适配器（3.x）自己也改用自己的 `mcp-adapter.json`、命令改叫 `/mcp-adapter`，就是为了和内置 MCP 共存——本仓库不再捆绑它。
 - **pi-web-access 0.30+** 默认改成「动态工具激活」：新会话只暴露一个 `web_enable`，模型调用后才出现 `web_search` / `fetch_content` / `source_check` 等（节省每轮上下文）。想回到「一开始就全量可用」，在 `~/.pi/agent/web-search.json` 写 `{ "toolActivation": "eager" }` 并重启 pi。
 - **工具暴露方式（`exposure`）**：pi 0.99+ 扩展可让工具不直接声明给模型，而是走 `codemode` / `deferred` / `hidden`。**chrome-devtools 0.54.0 起默认就是 `codemode`**：7 个 `chrome_devtools_*` 不再进模型工具表，需通过内置 codemode 脚本调用；而 codemode 默认不激活，所以要么在 `settings.json` 加 `{ "defaultTools": ["+codemode"] }`（推荐，顺带解锁 MCP/未来插件），要么用 `/chrome-devtools` → Browser settings → Tool mode 改成 `direct`（退回每个工具常驻上下文）或 `lazy`。没配的话工具会静默消失，只在启动时提示一次。
-- 本仓库其余插件（lsp / plan-mode / sync / subagents / web-access / commandcode-provider）仍直接声明工具，未受影响。
+- 本仓库其余插件（lsp / plan-mode / subagents / web-access / commandcode-provider）仍直接声明工具，未受影响。
 
 ### 已配置的 MCP 服务器（2026-10-08）
 
