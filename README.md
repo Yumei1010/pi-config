@@ -32,7 +32,7 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 | **minimal-statusline** | 极简多彩状态栏（模型/上下文/Token/费用/缓存命中） | [README](extensions/minimal-statusline/README.md) |
 | **commandcode-plan** | Command Code 套餐过滤：模型列表只留当前套餐可用的模型 | [README](extensions/commandcode-plan/README.md) |
 | **provider-switch** | DeepSeek / OpenCode Go / Command Code 模型切换 | [README](extensions/provider-switch/README.md) |
-| **project-memory** | 两级记忆知识库 + 分段预算注入 + GitHub 私有仓库云同步 | [README](extensions/project-memory/README.md) |
+| **project-memory** | 两级记忆知识库 + 条目级检索（BM25 + LLM 语义索引）+ GitHub 私有仓库云同步 | [README](extensions/project-memory/README.md) |
 | **command-chinese** | 指令说明汉化 + /all 指令一览 | [README](extensions/command-chinese/README.md) |
 | **session-auto-name** | 自动提取首条消息作为会话名称 | [README](extensions/session-auto-name/README.md) |
 
@@ -170,7 +170,7 @@ Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 pr
 | `/commandcode-zdr [on\|off]` | 零数据保留开关（0.8.7 起；写 agent 目录 settings.json，`CMD_ZDR` 环境变量优先） |
 | `/commandcode-plan [refresh\|list]` | 查看/重新探测套餐可用模型（决定模型列表显示哪些） |
 | `/commandcode-refresh` | 刷新 Command Code 模型目录 |
-| `/memory [global\|<章节>\|save\|compact\|clear\|cloud …]` | 记忆概览/单节展开/保存/压缩 + 云同步 |
+| `/memory [global\|search <关键词>\|index\|<章节>\|save\|compact\|clear\|cloud …]` | 记忆概览/检索/语义索引/单节展开/保存/压缩 + 云同步 |
 | `/all` | 全部指令 + 中文说明一览 |
 
 > 项目级技能用 `/skill:gframework-conventions` 调用（仅在上方那两个 GFramework 仓库内可用）。
