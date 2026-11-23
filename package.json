@@ -23,7 +23,6 @@
       "node_modules/@narumitw/pi-plan-mode/dist/index.ts",
       "node_modules/@narumitw/pi-retry/src/index.ts",
       "node_modules/@narumitw/pi-subagents/src/index.ts",
-      "node_modules/@narumitw/pi-sync/dist/index.ts",
       "node_modules/@narumitw/pi-wait-what/src/wait-what.ts"
     ],
     "themes": [
@@ -41,7 +40,6 @@
     "@narumitw/pi-plan-mode": "0.60.3",
     "@narumitw/pi-retry": "0.31.0",
     "@narumitw/pi-subagents": "1.0.2",
-    "@narumitw/pi-sync": "0.65.0",
     "@narumitw/pi-wait-what": "0.13.1",
     "pi-commandcode-provider": "0.8.7",
     "pi-web-access": "0.48.0"
