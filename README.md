@@ -1,6 +1,6 @@
 # Pi 开发环境配置
 
-本仓库是一个 **pi package**：5 个自定义插件 + 11 个依赖插件捆绑发布，一条命令在新电脑上复刻完整 Pi 编码助手配置。
+本仓库是一个 **pi package**：6 个自定义插件 + 11 个依赖插件捆绑发布，一条命令在新电脑上复刻完整 Pi 编码助手配置。
 
 ## 安装
 
@@ -29,7 +29,8 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 
 | 插件 | 功能 | 文档 |
 |------|------|------|
-| **minimal-statusline** | 极简多彩状态栏（模型/上下文/Token/费用） | [README](extensions/minimal-statusline/README.md) |
+| **minimal-statusline** | 极简多彩状态栏（模型/上下文/Token/费用/缓存命中） | [README](extensions/minimal-statusline/README.md) |
+| **commandcode-plan** | Command Code 套餐过滤：模型列表只留当前套餐可用的模型 | [README](extensions/commandcode-plan/README.md) |
 | **provider-switch** | DeepSeek / OpenCode Go / Command Code 模型切换 | [README](extensions/provider-switch/README.md) |
 | **project-memory** | 两级记忆知识库 + GitHub 私有仓库云同步 | [README](extensions/project-memory/README.md) |
 | **command-chinese** | 指令说明汉化 + /all 指令一览 | [README](extensions/command-chinese/README.md) |
@@ -124,7 +125,7 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 
 ### Command Code 接入
 
-Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.8.7 快照 105 个，本机 `--list-models` 可见 105 个）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
+Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.8.7 快照 105 个；本机 `--list-models` 可见 **65 个**——套餐过滤后的数量，见下节）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
 
 > 0.8.0 是破坏性版本：`403 upgrade_required` 不再回退到 `/alpha/generate`，只走 Provider API（GOAT / Pro / Max 套餐都带 Provider API 权限），请求级超时与重试交给 pi 宿主；同时新增 `/commandcode-endpoint <模型id> auto|responses|chat-completions`（按模型固定走哪条 wire，存 `commandcode-routing.json`）和 `/commandcode-diagnostics`（可分享的诊断报告，只含状态与耗时、不含 prompt/凭据）。
 >
@@ -134,7 +135,24 @@ Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 pr
 
 > 早期 `provider-switch` 里还手写过一套 `command-code` provider（21 个模型 + 静态清单）。它与 `commandcode` 指向**同一个上游**（`api.commandcode.ai/provider/v1`），却各自维护模型清单，既重复又容易混淆，且连接不稳——已于 2026-09-16 删除，`/switch cc`、`/switch cco`、`/switch commandcode` 现在都指向 `commandcode`。
 >
-> 状态栏的订阅配额走 Provider API 的 alpha 端点（`Authorization: Bearer <API key>`，与 `/commandcode-quota` 同一套数据源），**不再依赖浏览器 Cookie**。key 来源：`COMMAND_CODE_API_KEY` 环境变量 → `~/.commandcode/auth.json` → `~/.pi/agent/auth.json` → `~/.omp/agent/auth.json`（条目名 `commandcode` / `command-code` 都认）。旧的 `~/.pi/agent/command-code-cookie.txt` 已废弃——`internal/billing` 端点现在对 Cookie 一律返回 401，表现为状态栏永远显示「配额 --」。
+> 状态栏不再显示订阅配额（2026-11 移除）。alpha 配额端点结构反复变动，维护成本高于收益；需要看配额就用 `/commandcode-quota`（provider 扩展自带的完整看板：套餐、credits、5h/周窗口、API key 名）。
+
+### Command Code 套餐过滤（commandcode-plan）
+
+`/provider/v1/models` 返回的是**全部** 105 个模型，与套餐无关；套餐外模型只在真正推理时回 `403 MODEL_NOT_IN_PLAN`。pi 的模型选择器没有「隐藏模型」能力（`models.json` 只能覆盖、不能删），所以由 `extensions/commandcode-plan` 在 provider 注册**之前**换掉目录：
+
+1. 读可用性快照 `~/.pi/agent/commandcode-available.json`（`scripts/commandcode-plan-probe.mjs` 生成的探测结果）
+2. 拉一次公开模型目录（该端点不需要鉴权），只保留快照里 `ok` 的模型
+3. 把过滤后的目录写进 `COMMANDCODE_MODELS_URL`（`data:` URL）**并**重写 provider 的模型缓存——provider 冷启动先读缓存注册，后台 refresh 再从 `data:` URL 取，两条路径都是过滤后的列表
+
+刷新快照：`/commandcode-plan refresh`（或 `node scripts/commandcode-plan-probe.mjs`），然后 `/reload`。探测对每个模型发一个 `max_tokens=16` 的最小请求，6 路并发、全量约 30–60 秒；403 不计费，通过的请求成本可忽略。
+
+本机 2026-11-23 快照：**65 / 105 可用**。其余分族：19 个 `Pro 以上`、10 个 `Provider 以上`、2 个 `Max 以上`、4 个上游路由坏（400）、2 个 404、1 个区域不可用、2 个 Claude（CC 漏了套餐门，永久 `upstream_refused`）。
+
+注意：
+- `/commandcode-status` 的 `endpoint:` 行会显示 `data:application/json;base64,…` 前缀（provider 的红版权仅脱敏 host/path），属预期；看过滤结果用 `/commandcode-plan`。
+- 快照缺失/不合法，或你自己设了 `COMMANDCODE_MODELS_URL`（镜像/代理）时，本扩展不做任何事，退回显示全部模型。
+- 快照超过 14 天后 `/commandcode-plan` 会提醒重新探测（换套餐后会变）。
 
 ## 指令速查
 
@@ -149,6 +167,7 @@ Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 pr
 | `/commandcode-diagnostics` | 生成可分享的 Command Code 诊断报告（耗时/状态，不含内容） |
 | `/commandcode-endpoint <模型id> <auto\|responses\|chat-completions>` | 固定单个模型走的 Provider API 通道 |
 | `/commandcode-zdr [on\|off]` | 零数据保留开关（0.8.7 起；写 agent 目录 settings.json，`CMD_ZDR` 环境变量优先） |
+| `/commandcode-plan [refresh\|list]` | 查看/重新探测套餐可用模型（决定模型列表显示哪些） |
 | `/commandcode-refresh` | 刷新 Command Code 模型目录 |
 | `/memory [global\|save\|clear\|cloud …]` | 两级记忆管理 + 云同步 |
 | `/all` | 全部指令 + 中文说明一览 |
@@ -253,7 +272,7 @@ pi update --models         # 刷新模型目录（/model 列表）
    - **插件是否改用新的工具暴露方式**：上游可能把工具改成 `exposure: "codemode"` / `"deferred"`（chrome-devtools 0.54 就是），此时必须启用 `defaultTools: ["+codemode"]` 或在插件设置里切 `direct`/`lazy`，否则工具**静默消失**（pi 只在启动时提示一次）。升级后用本文的暗号实验顺手问一句「列出你要用的浏览器工具」验证
 4. **捆绑插件升级**：`npm outdated` 有新版 → **先确认上游没换设计**（对比工具/命令表，如 pi-subagents 2.x/3.x 删掉了整个委派套件）→ 改 `package.json` 精确版本号 → `npm install` → 校验 `pi.extensions` 里的入口路径仍存在（上游可能把入口从 `src/index.ts` 改成 `dist/index.ts`）→ `npm run typecheck` → `pi --list-models --offline` 看插件是否报错 → 提交推送 → 各机器 `pi update --extensions`
 5. **插件升级后补汉化**：Narumiruna 系列升级后跑 `/all`，看是否有新子命令落到英文（需补 `extensions/command-chinese/index.ts` 的 `SUB_CN_MAP`）
-6. **状态栏配额**：显示「配额 未登录」= 找不到 Command Code 的 API key（查 `COMMAND_CODE_API_KEY` / `~/.commandcode/auth.json` / `~/.pi/agent/auth.json`）；显示「配额 拉取失败」= key 失效或上游改版（先跑 `/commandcode-quota` 看报错，401/403 重新登录）；旧的 `~/.pi/agent/command-code-cookie.txt` 已废弃，可删
+6. **状态栏与配额**：状态栏只剩模型/上下文/Token/缓存命中/费用（订阅配额已移除）。要看配额用 `/commandcode-quota`；`配额`相关报错与旧 Cookie 方案都已不存在（`~/.pi/agent/command-code-cookie.txt` 可以删）。
 7. **认证体检**：`/health` 全绿；`git status` 干净、本地不落后 origin
 8. **入口路径**：`node -e "const d=require('./package.json');console.log(d.pi.extensions.filter(p=>!require('fs').existsSync(p)))"` 应输出 `[]`
 9. **端到端冒烟（升级后必做）**：`pi -p --no-session --provider commandcode --model deepseek/deepseek-v4.1-flash --append-system-prompt "若被问到暗号必须原样回答 MUSTARD-7391" "暗号是什么？"` —— 扩展加载失败、provider 丢提示词/工具都会在这里露出来
