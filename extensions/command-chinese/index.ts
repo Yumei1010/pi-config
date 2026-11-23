@@ -68,6 +68,7 @@ const CN_MAP: Record<string, string> = {
   "commandcode-quota": "查看 Command Code 账号用量与配额",
   "commandcode-endpoint": "为单个模型指定 Provider API 路由（auto/responses/chat-completions）",
   "commandcode-diagnostics": "生成可分享的 Command Code 诊断报告",
+  "commandcode-zdr": "查看/切换零数据保留（ZDR）开关",
   websearch: "网页搜索",
   curator: "搜索结果整理",
   "google-account": "Google 账号管理",
@@ -163,6 +164,8 @@ const SUB_CN_MAP: Record<string, string> = {
   "commandcode-endpoint auto": "恢复该模型的目录路由",
   "commandcode-endpoint responses": "该模型改走 OpenAI Responses 通道",
   "commandcode-endpoint chat-completions": "该模型改走 Chat Completions 通道",
+  "commandcode-zdr on": "开启零数据保留（写入 agent settings.json）",
+  "commandcode-zdr off": "关闭零数据保留（CMD_ZDR 环境变量优先）",
 };
 
 /** 尝试精确匹配或带 skill:/模板前缀的 name */
