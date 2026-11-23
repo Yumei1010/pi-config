@@ -37,9 +37,37 @@ const PROJECT_MEMORY_FILE = "memory.md";
 const GLOBAL_MEMORY_FILE = "memory.md";
 const CHANGES_FILE = "changes.json";
 
-/** 注入系统提示词时各记忆的上限（超过截断） */
-const MAX_GLOBAL_INJECT = 2000;
-const MAX_PROJECT_INJECT = 4000;
+/**
+ * 注入预算：每个章节单独限额 + 总体上限。
+ *
+ * 旧实现是「整个文件头部截断 4000 字符」，而 progress 一个章节就会长到 9KB，
+ * 结果 todos/files/decisions 永远进不了上下文。现在按章节分配预算、优先注入
+ * 决策类信息，日志类章节只取最新的几条。
+ */
+interface SectionBudget {
+  key: string;
+  max: number;
+}
+
+const PROJECT_INJECT_PLAN: readonly SectionBudget[] = [
+  { key: "goal", max: 400 },
+  { key: "todos", max: 700 },
+  { key: "files", max: 500 },
+  { key: "decisions", max: 800 },
+  { key: "progress", max: 800 },
+  { key: "notes", max: 400 },
+  { key: "completed", max: 240 },
+];
+
+/** 项目记忆总体注入上限（按上面顺序累加，超了就只写一行提示） */
+const MAX_PROJECT_INJECT = 3200;
+/** 全局记忆总体注入上限（条目少，一次性全给） */
+const MAX_GLOBAL_INJECT = 900;
+/** 未列入 PLAN 的自定义章节，每个最多给这么多字符 */
+const MAX_CUSTOM_SECTION = 300;
+
+/** 记忆文件超过这个大小就在 /memory 与注入尾部提醒压缩 */
+const MEMORY_SIZE_WARN = 12_000;
 
 /** 最近修改文件记录上限 */
 const MAX_CHANGES = 20;
@@ -163,10 +191,21 @@ async function writeChanges(cwd: string, changes: ChangeRecord[]): Promise<void>
   await writeText(changesPath(cwd), JSON.stringify(changes.slice(0, MAX_CHANGES), null, 2));
 }
 
-/** 在指定 section 下追加要点；section 不存在则创建 */
+/** 全局记忆很小，按同一个渲染器跑，只给单章节一个宽预算 */
+const GLOBAL_INJECT_PLAN: readonly SectionBudget[] = [
+  { key: "notes", max: 900 },
+  { key: "decisions", max: 400 },
+];
+
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-export function appendToSection(md: string, section: string, content: string): string {
+/** 把内容规范化成可比对的条目（去前缀 - *、压缩空白、小写） */
+function normalizeBullet(line: string): string {
+  return line.replace(/^[-*\s]+/, "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/** 在指定 section 下追加要点；section 不存在则创建；已有的相同条目自动跳过 */
+export function appendToSection(md: string, section: string, content: string): { text: string; added: number; skipped: number } {
   const title = SECTION_TITLES[section] ?? section;
   // 匹配小节标题行，例如 "## 备注 (notes)" / "## 目标 (goal)" / "## 备注"。
   // 注意：不能用 \b 收尾——JS 的 \b 基于 ASCII 词字符，中文标题（备注/目标…）
@@ -180,31 +219,187 @@ export function appendToSection(md: string, section: string, content: string): s
     .filter(Boolean);
 
   const match = md.match(bulletPattern);
+
+  // 同一章节里已有相同条目就不再添加（模型反复 append 同一件事是常见现象）
+  const existing = new Set<string>();
+  if (match && match.index !== undefined) {
+    const rest = md.slice(match.index + match[0].length);
+    const body = rest.split(/^##\s+/m)[0] ?? "";
+    for (const line of body.split("\n")) {
+      if (line.trim().startsWith("-")) existing.add(normalizeBullet(line));
+    }
+  }
+  const unique = bullets.filter((bullet) => !existing.has(normalizeBullet(bullet)));
+  const skipped = bullets.length - unique.length;
+  if (unique.length === 0) return { text: md, added: 0, skipped };
+
+  const inserted = unique.map((b) => `- ${b}`).join("\n");
   if (match && match.index !== undefined) {
     const insertAt = match.index + match[0].length;
     const before = md.slice(0, insertAt);
     const after = md.slice(insertAt);
     const padding = after.startsWith("\n") ? "" : "\n";
-    return (
-      before +
-      padding +
-      "\n" +
-      bullets.map((b) => `- ${b}`).join("\n") +
-      (after.replace(/^\n+/, "") ? "\n\n" + after.replace(/^\n+/, "") : "\n")
-    );
+    return {
+      text:
+        before +
+        padding +
+        "\n" +
+        inserted +
+        (after.replace(/^\n+/, "") ? "\n\n" + after.replace(/^\n+/, "") : "\n"),
+      added: unique.length,
+      skipped,
+    };
   }
 
-  return (
-    md.trimEnd() +
-    `\n\n## ${title} (${section})\n` +
-    bullets.map((b) => `- ${b}`).join("\n") +
-    "\n"
-  );
+  return {
+    text: md.trimEnd() + `\n\n## ${title} (${section})\n` + inserted + "\n",
+    added: unique.length,
+    skipped,
+  };
 }
 
-function truncate(text: string, max: number, fileLabel: string): string {
-  if (text.length <= max) return text;
-  return text.slice(0, max) + `\n\n…（${fileLabel} 已截断，完整内容请用 project_memory 工具 operation=read 查看）`;
+// ── 记忆解析与分段注入 ──────────────────────────────────────────
+
+interface MemorySection {
+  key: string;
+  title: string;
+  body: string;
+}
+
+const SECTION_KEY_BY_HEADING = (() => {
+  const map = new Map<string, string>();
+  for (const [key, title] of Object.entries(SECTION_TITLES)) {
+    map.set(title, key);
+    map.set(key, key);
+  }
+  return map;
+})();
+
+/** "目标 (goal)" / "goal" / "备注" → 归一的章节名 */
+function sectionKeyOf(heading: string): string {
+  const trimmed = heading.trim();
+  const paren = /\(([^)]+)\)\s*$/.exec(trimmed);
+  const inner = paren?.[1]?.trim();
+  if (inner && SECTION_KEY_BY_HEADING.has(inner)) return SECTION_KEY_BY_HEADING.get(inner) as string;
+  const direct = SECTION_KEY_BY_HEADING.get(trimmed);
+  if (direct) return direct;
+  return (inner ?? trimmed).toLowerCase();
+}
+
+/** 按 `## ` 标题拆分记忆文件；首个标题前的导语当 preamble */
+export function parseMemory(md: string): { preamble: string; sections: MemorySection[] } {
+  const lines = md.split(/\r?\n/);
+  const sections: MemorySection[] = [];
+  const preambleLines: string[] = [];
+  let current: MemorySection | undefined;
+
+  for (const line of lines) {
+    const heading = /^##\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      current = { key: sectionKeyOf(heading[1]), title: heading[1].trim(), body: "" };
+      sections.push(current);
+      continue;
+    }
+    if (current) current.body += `${line}\n`;
+    else preambleLines.push(line);
+  }
+
+  return { preamble: preambleLines.join("\n").trim(), sections };
+}
+
+/** 去空行后的有效内容行（保留缩进与子列表） */
+function sectionLines(body: string): string[] {
+  return body
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0);
+}
+
+/** 按字符预算裁剪一段行；返回被省略的行数 */
+function clipLines(lines: readonly string[], max: number): { text: string; omitted: number } {
+  let text = "";
+  let index = 0;
+  for (; index < lines.length; index++) {
+    const line = lines[index];
+    if (text.length + line.length + 1 > max) break;
+    text = text ? `${text}\n${line}` : line;
+  }
+  if (index === 0 && lines.length > 0) {
+    // 第一行就超预算：硬切，至少给一行
+    return { text: `${lines[0].slice(0, Math.max(40, max - 1))}…`, omitted: lines.length - 1 };
+  }
+  return { text, omitted: lines.length - index };
+}
+
+function formatSize(chars: number): string {
+  return chars >= 1024 ? `${(chars / 1024).toFixed(1)}KB` : `${chars} 字符`;
+}
+
+/**
+ * 把一份记忆渲染成注入用的 Markdown 块。
+ *
+ * - 已知章节按 PLAN 顺序与各自预算注入，日志类章节只取最新的几条（append 把新条目插在章节开头）
+ * - 计划外的自定义章节也保留（每个 `MAX_CUSTOM_SECTION`），不丢用户自建内容
+ * - 预算耗尽时不再硬抹，而是列出未注入的章节名，让模型需要时 `operation=read section=…`
+ */
+export function renderMemoryBlock(
+  label: string,
+  md: string,
+  plan: readonly SectionBudget[],
+  totalBudget: number,
+): string {
+  const { sections } = parseMemory(md);
+  if (md.trim().length === 0) return "";
+  if (sections.length === 0) {
+    const { text, omitted } = clipLines(sectionLines(md), totalBudget);
+    return `## ${label}\n\n${text}${omitted > 0 ? `\n…（还有 ${omitted} 行未注入）` : ""}`;
+  }
+
+  const byKey = new Map(sections.map((section) => [section.key, section]));
+  const rendered: string[] = [];
+  const notInjected: string[] = [];
+  let used = 0;
+
+  const pushSection = (section: MemorySection, max: number) => {
+    const remaining = totalBudget - used;
+    if (remaining <= 40) {
+      notInjected.push(section.key);
+      return;
+    }
+    const lines = sectionLines(section.body);
+    if (lines.length === 0) return; // 空章节不占预算
+    const { text, omitted } = clipLines(lines, Math.min(max, remaining));
+    const tail = omitted > 0 ? `\n…（还有 ${omitted} 行未注入，用 project_memory operation=read section=${section.key} 展开）` : "";
+    const knownTitle = SECTION_TITLES[section.key];
+    const heading = knownTitle ? `${knownTitle} (${section.key})` : section.title;
+    rendered.push(`### ${heading}\n${text}${tail}`);
+    used += text.length + 40;
+  };
+
+  for (const budget of plan) {
+    const section = byKey.get(budget.key);
+    if (section) pushSection(section, budget.max);
+  }
+
+  const planned = new Set(plan.map((budget) => budget.key));
+  for (const section of sections) {
+    if (!planned.has(section.key)) pushSection(section, MAX_CUSTOM_SECTION);
+  }
+
+  const sizeNote = md.length > MEMORY_SIZE_WARN ? `\n记忆文件 ${formatSize(md.length)}，建议 /memory compact 压缩后重新注入。` : "";
+  const skipNote = notInjected.length > 0 ? `\n未注入：${notInjected.join("、")}（project_memory operation=read section=<章节> 按需读取）` : "";
+
+  return [`## ${label}`, ...rendered, sizeNote + skipNote].filter(Boolean).join("\n\n");
+}
+
+/** 单章节读取（避免 read 把 20KB 文件整个塞回上下文） */
+export function readSection(md: string, section: string): string {
+  const { sections } = parseMemory(md);
+  const wanted = sections.find((item) => item.key === section) ?? sections.find((item) => item.key === sectionKeyOf(section));
+  if (!wanted) {
+    const names = sections.map((item) => item.key).join(" / ") || "（无）";
+    return `没有章节 "${section}"。现有章节：${names}`;
+  }
+  return `${SECTION_TITLES[wanted.key] ?? wanted.title}（${formatSize(wanted.body.length)}）\n\n${wanted.body.trim()}`;
 }
 
 // ── 云同步：GitHub 私有仓库记忆仓库 ────────────────────────
@@ -389,10 +584,10 @@ export default function (pi: ExtensionAPI) {
 
     const parts: string[] = [];
     if (globalMemory.trim()) {
-      parts.push(`## 全局记忆（跨项目长期偏好与经验）\n\n${truncate(globalMemory.trim(), MAX_GLOBAL_INJECT, "全局记忆")}`);
+      parts.push(renderMemoryBlock("全局记忆（跨项目长期偏好与经验）", globalMemory.trim(), GLOBAL_INJECT_PLAN, MAX_GLOBAL_INJECT));
     }
     if (projectMemory.trim()) {
-      parts.push(`## 项目记忆（本项目状态，多会话共享）\n\n${truncate(projectMemory.trim(), MAX_PROJECT_INJECT, "项目记忆")}`);
+      parts.push(renderMemoryBlock("项目记忆（本项目状态，多会话共享）", projectMemory.trim(), PROJECT_INJECT_PLAN, MAX_PROJECT_INJECT));
     }
     const changes = await readChanges(ctx.cwd);
     if (changes.length > 0) {
@@ -421,16 +616,17 @@ export default function (pi: ExtensionAPI) {
     description:
       "读取、追加、重写或清空记忆。记忆分两级：scope=global 为跨项目全局记忆（长期偏好、经验、习惯，存 ~/.pi/agent/memory.md）；scope=project 为当前项目记忆（目标/进度/决策/待办/关键文件，存 .pi/memory.md，同项目多会话共享）。" +
       "章节：goal(目标) progress(当前任务) completed(已完成) decisions(决策) todos(待办) files(关键文件) notes(备注)。" +
+      "read 带 section 只返回该章节；append 会自动跳过与已有条目重复的内容。" +
       "在以下情况使用：完成重要里程碑、上下文接近上限、用户要求记住或保存进度、新会话需要回顾之前的工作。",
     promptSnippet: "跨会话读取/保存记忆（全局偏好 + 项目目标/进度/决策/待办）",
     promptGuidelines: [
       "Use project_memory to save important project state (goals, progress, decisions, todos, key files) when completing a milestone, when the context is nearly full, or when the user asks to remember or save progress. Use scope=project for project state; use scope=global for cross-project preferences, reusable techniques, and coding habits.",
-      "Use operation=append to add a few bullets to an existing section; use operation=rewrite to replace the whole memory with a fresh snapshot (structure: 目标/当前任务/已完成/决策/待办/关键文件/备注).",
-      "At the start of a session, if the injected memory seems incomplete or the user wants to continue previous work, use project_memory operation=read to get the full memory.",
+      "Use operation=append to add a few bullets to an existing section (identical bullets are skipped automatically); use operation=rewrite to replace the whole memory with a fresh snapshot (structure: 目标/当前任务/已完成/决策/待办/关键文件/备注). Keep rewrites compact: progress 3-5 open items, completed milestones only, whole file under ~3500 characters.",
+      "The injected memory shows only the newest part of each section. When you need details that were clipped, call operation=read with a section (goal/progress/completed/decisions/todos/files/notes) instead of reading the whole file.",
     ],
     parameters: Type.Object({
       operation: StringEnum(["read", "append", "rewrite", "clear"] as const, {
-        description: "read=读取完整记忆；append=向某 section 追加要点；rewrite=整体重写记忆；clear=清空记忆",
+        description: "read=读取记忆（可配合 section 只读一节）；append=向某 section 追加要点；rewrite=整体重写记忆；clear=清空记忆",
       }),
       scope: Type.Optional(
         StringEnum(["global", "project"] as const, {
@@ -439,7 +635,7 @@ export default function (pi: ExtensionAPI) {
       ),
       section: Type.Optional(
         StringEnum([...SECTIONS], {
-          description: "append 时写入的章节：goal/progress/completed/decisions/todos/files/notes",
+          description: "章节：goal/progress/completed/decisions/todos/files/notes。append 时必填，read 时可选（只返回该章节）",
         }),
       ),
       content: Type.Optional(
@@ -455,12 +651,22 @@ export default function (pi: ExtensionAPI) {
 
         switch (params.operation) {
           case "read": {
+            const section = params.section as (typeof SECTIONS)[number] | undefined;
+            if (section && current.trim()) {
+              return {
+                content: [{ type: "text", text: readSection(current, section) }],
+                details: { scope: isGlobal ? "global" : "project", section },
+              };
+            }
+            const summary = current.trim()
+              ? `（${formatSize(current.length)}）`
+              : "";
             return {
               content: [
                 {
                   type: "text",
                   text: current.trim()
-                    ? current
+                    ? `${summary}\n\n${current}`
                     : `（${isGlobal ? "全局" : "项目"}记忆为空）\n\n可用 operation=append/rewrite 保存，例如：\n` + MEMORY_TEMPLATE,
                 },
               ],
@@ -473,13 +679,29 @@ export default function (pi: ExtensionAPI) {
             if (!content) {
               return { content: [{ type: "text", text: "append 需要提供 content（要追加的要点）。" }], details: {} };
             }
-            const next = appendToSection(current, section, content);
+            const { text: next, added, skipped } = appendToSection(current, section, content);
+            if (added === 0) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `${SECTION_TITLES[section] ?? section} 章节里已经有这 ${skipped} 条完全相同的内容，跳过未写入。`,
+                  },
+                ],
+                details: { scope: isGlobal ? "global" : "project", section, added: 0, skipped },
+              };
+            }
             await writeText(file, next);
             return {
               content: [
-                { type: "text", text: `已追加到${isGlobal ? "全局" : "项目"}记忆的 "${SECTION_TITLES[section] ?? section}" 章节。` },
+                {
+                  type: "text",
+                  text:
+                    `已追加到${isGlobal ? "全局" : "项目"}记忆的 "${SECTION_TITLES[section] ?? section}" 章节（${added} 条` +
+                    `${skipped > 0 ? `，${skipped} 条重复已跳过` : ""}；该节现共 ${formatSize(next.length)}）。`,
+                },
               ],
-              details: { scope: isGlobal ? "global" : "project", section, length: next.length },
+              details: { scope: isGlobal ? "global" : "project", section, added, skipped, length: next.length },
             };
           }
           case "rewrite": {
@@ -555,8 +777,11 @@ export default function (pi: ExtensionAPI) {
       warnBand = band;
       if (band >= 2) {
         pi.sendUserMessage(
-          "上下文使用率即将达到上限。请立即使用 project_memory 工具（scope=project, operation=rewrite）把当前项目状态保存为结构化记忆（目标/进度/已完成/决策/待办/关键文件），" +
-            "如有值得沉淀的跨项目经验也可用 scope=global 追加。保存后简要告知用户可安全新开会话继续。",
+          "上下文使用率即将达到上限。请立即用 project_memory 工具（scope=project, operation=rewrite）把项目状态写成**紧凑**快照：" +
+            "goal ≤ 3 条；progress 只留当前未完成的 3–5 条；completed 只留里程碑（≤ 8 条，一行一条）；" +
+            "decisions ≤ 6 条（附原因）；todos ≤ 6 条；files ≤ 8 条；notes ≤ 8 条。" +
+            "整个文件控制在 3500 字符内——不要逐条搬运旧内容，旧条目该合就合、该删就删。" +
+            "完成后简要告知用户可安全新开会话继续。",
           { deliverAs: "followUp" },
         );
         ctx.ui.notify(
@@ -575,9 +800,9 @@ export default function (pi: ExtensionAPI) {
 
   // ── /memory 命令 ──────────────────────────────────────────
   pi.registerCommand("memory", {
-    description: "记忆：/memory 项目 · global 全局 · save 保存 · clear 清空 · cloud 云同步",
+    description: "记忆：/memory 概览 · global 全局 · save 保存 · compact 压缩 · clear 清空 · cloud 云同步",
     getArgumentCompletions: (prefix) => {
-      const words = ["global", "save", "clear", "clear-global", "cloud", "cloud set", "cloud push", "cloud pull", "cloud status", "cloud on", "cloud off"];
+      const words = ["global", "save", "compact", "clear", "clear-global", "cloud", "cloud set", "cloud push", "cloud pull", "cloud status", "cloud on", "cloud off"];
       return words.filter((w) => w.startsWith(prefix)).map((w) => ({ value: w, label: w }));
     },
     handler: async (args, ctx) => {
@@ -638,10 +863,24 @@ export default function (pi: ExtensionAPI) {
       if (arg === "save") {
         pi.sendUserMessage(
           "请使用 project_memory 工具（scope=project, operation=rewrite）把当前项目的状态保存为结构化项目记忆：" +
-            "包括目标、当前任务与进度、已完成事项、重要决策、待办、关键文件。如有跨项目偏好的经验也可用 scope=global 追加。",
+            "包括目标、当前任务与进度、已完成事项、重要决策、待办、关键文件。" +
+            "progress 只写当前未完成的 3–5 条，completed 只写里程碑（≤ 8 条），总长度控制在 3500 字符内。" +
+            "如有跨项目偏好的经验也可用 scope=global 追加。",
           { deliverAs: "followUp" },
         );
         ctx.ui.notify("已触发记忆保存（AI 正在生成记忆快照）…", "info");
+        return;
+      }
+
+      if (arg === "compact") {
+        pi.sendUserMessage(
+          "请把项目记忆（.pi/memory.md）压缩成紧凑快照，用 project_memory 工具 operation=rewrite 整体写回：" +
+            "合并重复条目；progress 只留当前未完成的 3–5 条（已完成的移到 completed 或删掉）；" +
+            "completed 合成里程碑行（≤ 8 条）；decisions/files/notes 去重并保留仍有效的；todos 只留未完成的。" +
+            "整个文件控制在 3500 字符内，不要丢仍是事实的信息。如全局记忆也有冗余，用 scope=global 一并压缩。",
+          { deliverAs: "followUp" },
+        );
+        ctx.ui.notify("已触发记忆压缩（AI 会重写为紧凑快照）…", "info");
         return;
       }
 
@@ -671,8 +910,28 @@ export default function (pi: ExtensionAPI) {
         );
         return;
       }
-      const shown = memory.length > 2500 ? memory.slice(0, 2500) + "\n…（已截断，完整内容见文件）" : memory;
-      ctx.ui.notify(shown, "info");
+
+      // 默认只给概览（全部 20KB 塞进 notify 既看不清也刷屏），要看具体内容用 /memory <section>
+      const { sections } = parseMemory(memory);
+      const wanted = SECTIONS.includes(arg as (typeof SECTIONS)[number]) ? arg : undefined;
+      if (wanted) {
+        ctx.ui.notify(readSection(memory, wanted).slice(0, 2500), "info");
+        return;
+      }
+
+      const lines = [
+        `${isGlobal ? "全局" : "项目"}记忆：${file}`,
+        `总大小 ${formatSize(memory.length)}${memory.length > MEMORY_SIZE_WARN ? "  ⚠ 偏大，建议 /memory compact" : ""}`,
+        "",
+        ...sections.map((section) => {
+          const count = sectionLines(section.body).filter((line) => line.trim().startsWith("-")).length;
+          return `· ${SECTION_TITLES[section.key] ?? section.title}（${section.key}）：${formatSize(section.body.length)}，${count} 条`;
+        }),
+        "",
+        "展开单节：/memory goal|progress|completed|decisions|todos|files|notes",
+        "压缩：/memory compact（AI 重写为紧凑快照）",
+      ];
+      ctx.ui.notify(lines.join("\n"), "info");
     },
   });
 }
