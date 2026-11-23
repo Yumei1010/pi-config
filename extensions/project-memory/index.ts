@@ -468,7 +468,7 @@ export default function (pi: ExtensionAPI) {
             };
           }
           case "append": {
-            const section = params.section ?? "notes";
+            const section = (params.section ?? "notes") as (typeof SECTIONS)[number];
             const content = params.content?.trim() ?? "";
             if (!content) {
               return { content: [{ type: "text", text: "append 需要提供 content（要追加的要点）。" }], details: {} };
