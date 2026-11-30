@@ -22,7 +22,7 @@
 - 缓存命中率：**最新一条** assistant 消息的 `cacheRead / (input + cacheRead + cacheWrite)`
 - 格式化：≥10k 取整，<10k 保留一位小数
 
-刷新时机：`session_start` 与每次 `agent_end` 全量重扫（此时消息已落盘到 sessionManager，结果与内置 footer 对齐）。
+刷新时机：`session_start`、`agent_end`、`session_compact`、`session_tree` 全量重扫；`model_select` 立即刷新模型信息。最新 assistant 消息的提示 Token 为 0 时，缓存命中率显示 `--`，不会沿用上一条消息的比例。
 
 ## 为什么不显示订阅配额
 

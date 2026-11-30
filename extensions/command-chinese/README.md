@@ -23,12 +23,14 @@
 
 ## 说明
 
+- 用户映射只接受字符串说明，并在切换会话时重新加载；不同项目与插件实例之间的动态翻译互不污染。
+
 - 内置映射 46 条（内置命令 + 本仓库扩展 + plan-mode / subagents / chrome-devtools / lsp / sync / btw / caffeinate / wait-what / retry + web-access / commandcode-provider）
 - 二级/三级指令映射 71 条（plan / chrome-devtools / sync / caffeinate / subagents / memory / switch / mcp、commandcode-* 等）
 - 同步范围提醒：插件升级后要对着上游的**命令表源码**（如 pi-sync 的 `src/commands/command.ts`、plan-mode 的 `src/command.ts`）核一遍，新增子命令（例：sync 0.53 的 `conflicts`、caffeinate 的 6 个子命令）不会自动落进映射表
 - 重新计数（数字会随插件增减漂移，改完顺手核一下）：
   ```bash
-  node -e 'const t=require("fs").readFileSync("extensions/command-chinese/index.ts","utf8");for(const n of ["CN_MAP","SUB_CN_MAP"]){const s=t.indexOf("const "+n),e=t.indexOf("\n};",s);console.log(n,(t.slice(s,e).match(/^\s{2}(?:"[^"]+"|[A-Za-z0-9_-]+)\s*:/gm)||[]).length)}'
+  node -e 'const t=require("fs").readFileSync("extensions/command-chinese/index.ts","utf8");for(const n of ["DEFAULT_CN_MAP","SUB_CN_MAP"]){const s=t.indexOf("const "+n),e=t.indexOf("\n};",s);console.log(n,(t.slice(s,e).match(/^\s{2}(?:"[^"]+"|[A-Za-z0-9_-]+)\s*:/gm)||[]).length)}'
   ```
 - 内置 `/help` 与插件自身 UI 的英文描述由 pi/插件代码决定，扩展无法修改——补全和 `/all` 已覆盖。
 - **MCP 的汉化边界**（2026-10-08 查 pi 1.1.0 源码确认）：

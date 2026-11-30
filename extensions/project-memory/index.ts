@@ -33,7 +33,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { execFile } from "node:child_process";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const PROJECT_MEMORY_FILE = "memory.md";
 const GLOBAL_MEMORY_FILE = "memory.md";
@@ -700,12 +700,14 @@ async function enrichPending(
   for (const scope of scopes) {
     const view = await loadScopeView(cwd, scope);
     if (!view) continue;
+    const attempted = new Set<string>();
     for (let batch = 0; batch < maxBatches; batch++) {
-      const todo = (options.force ? view.index.chunks : view.index.chunks.filter((chunk) => !chunk.enriched)).slice(
+      const todo = view.index.chunks.filter((chunk) => !attempted.has(chunk.id) && (options.force || !chunk.enriched)).slice(
         0,
         ENRICH_BATCH,
       );
       if (todo.length === 0) break;
+      for (const chunk of todo) attempted.add(chunk.id);
 
       const payload = todo
         .map((chunk) => `${chunk.id}\t${chunk.section}\t${chunk.text.slice(0, ENRICH_TEXT_LIMIT)}`)
@@ -740,6 +742,7 @@ async function enrichPending(
       const freshMd = await readText(view.file);
       const fresh = buildIndex(scope, view.file, freshMd, view.index);
       for (const chunk of fresh.chunks) {
+        if (!todo.some((item) => item.id === chunk.id)) continue;
         const update = updates.get(chunk.id);
         if (!update) continue;
         chunk.kw = update.kw;
@@ -1166,13 +1169,15 @@ export default function (pi: ExtensionAPI) {
 
   // ── 自动维护 1：跟踪 edit/write 修改的文件 ──────────────────
   pi.on("tool_result", (event, ctx) => {
+    if (event.isError) return;
     if (event.toolName !== "edit" && event.toolName !== "write") return;
     const raw = event.input?.path;
     if (typeof raw !== "string" || !raw) return;
     try {
       const abs = resolve(ctx.cwd, raw);
       const rel = relative(ctx.cwd, abs).split(sep).join("/");
-      if (rel.startsWith("..") || rel.startsWith(`.${CONFIG_DIR_NAME}`)) return; // 忽略记忆/配置自身的写入
+      if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel) ||
+          rel === CONFIG_DIR_NAME || rel.startsWith(`${CONFIG_DIR_NAME}/`)) return; // 忽略项目外及记忆/配置自身的写入
       sessionChanges.set(rel, { tool: event.toolName, timestamp: Date.now() });
     } catch { /* ignore */ }
   });

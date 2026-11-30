@@ -28,7 +28,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 
 /** 各 provider 支持的 API Key 环境变量（/health 里作为 auth.json 之外的凭据来源） */
@@ -306,29 +306,20 @@ export default function (pi: ExtensionAPI) {
         }
         if (isUsableCredential(key)) {
           keys.set(prov, key);
-          lines.push(`  ✅ ${prov.padEnd(13)} 已配置（${source}，${key.slice(0, 8)}…）`);
+          lines.push(`  ✅ ${prov.padEnd(13)} 已配置（${source}）`);
         } else {
           lines.push(`  ❌ ${prov.padEnd(13)} 未配置凭据（auth.json / ${PROVIDER_ENV_KEYS[prov] ?? "环境变量"} / /login）`);
         }
       }
 
-      // 2. command-code cookie（订阅配额显示用；早于 OAuth 接入时代遗留的登录 cookie）
-      const cookie = await readCcCookie();      if (cookie) {
-        // 粗略检查 session_token 是否还在
-        const hasToken = cookie.includes("session_token");
-        lines.push(hasToken ? "  ✅ command-code-cookie 含 session_token" : "  ⚠️ cookie 缺少 session_token（可能过期）");
-      } else {
-        lines.push("  ⚠️ command-code cookie 未配置（配额显示会失效）");
-      }
-
-      // 3. 连通性测试（各 provider 的 models 端点）
+      // 2. 并发检查 models 端点（公开目录可达不代表推理凭据有效）
       lines.push("\n▍API 连通性");
       const tests: Array<[string, string]> = [
         ["deepseek", "https://api.deepseek.com/v1/models"],
         ["opencode-go", "https://opencode.ai/zen/go/v1/models"],
         ["commandcode", "https://api.commandcode.ai/provider/v1/models"],
       ];
-      for (const [prov, url] of tests) {
+      const results = await Promise.all(tests.map(async ([prov, url]) => {
         const key = keys.get(prov);
         const t0 = Date.now();
         try {
@@ -337,15 +328,13 @@ export default function (pi: ExtensionAPI) {
             signal: AbortSignal.timeout(10000),
           });
           const ms = Date.now() - t0;
-          if (res.ok) {
-            lines.push(`  ✅ ${prov.padEnd(13)} HTTP ${res.status} (${ms}ms)`);
-          } else {
-            lines.push(`  ❌ ${prov.padEnd(13)} HTTP ${res.status} (${ms}ms)`);
-          }
+          await res.body?.cancel();
+          return `  ${res.ok ? "✅" : "❌"} ${prov.padEnd(13)} HTTP ${res.status} (${ms}ms)`;
         } catch {
-          lines.push(`  ❌ ${prov.padEnd(13)} 连接失败 (${Date.now() - t0}ms)`);
+          return `  ❌ ${prov.padEnd(13)} 连接失败 (${Date.now() - t0}ms)`;
         }
-      }
+      }));
+      lines.push(...results, "  models 端点可达仅表示目录可访问，不代表凭据或套餐可推理。");
 
       const report = lines.join("\n");
       ctx.ui.notify(report, report.includes("❌") ? "warning" : "info");
@@ -356,18 +345,8 @@ export default function (pi: ExtensionAPI) {
 /** 读取 auth.json */
 async function readAuthJson(): Promise<Record<string, { key?: string }> | null> {
   try {
-    const raw = await readFile(join(homedir(), ".pi", "agent", "auth.json"), "utf-8");
+    const raw = await readFile(join(getAgentDir(), "auth.json"), "utf-8");
     return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-/** 读取 command-code cookie */
-async function readCcCookie(): Promise<string | null> {
-  try {
-    const raw = await readFile(join(homedir(), ".pi", "agent", "command-code-cookie.txt"), "utf-8");
-    return raw.trim() || null;
   } catch {
     return null;
   }

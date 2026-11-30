@@ -11,16 +11,23 @@
  *   4. 每个会话仅生效一次，API 失败时静默跳过
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
   let named = false;
   let namingInFlight = false;
+  let generation = 0;
+  let pending: AbortController | undefined;
 
-  pi.on("session_start", (_event) => {
+  const reset = () => {
+    generation += 1;
+    pending?.abort();
+    pending = undefined;
     named = false;
     namingInFlight = false;
-  });
+  };
+  pi.on("session_start", reset);
+  pi.on("session_shutdown", reset);
 
   pi.on("before_agent_start", async (event, ctx) => {
     // pi 1.2 起该事件也会由 pi.sendMessage(triggerTurn) 的 custom 消息触发，
@@ -38,6 +45,11 @@ export default function (pi: ExtensionAPI) {
     const modelRegistry = ctx.modelRegistry;
     if (!model) return;
     namingInFlight = true;
+    named = true; // 每个会话只尝试一次，失败也不重复请求
+    const currentGeneration = generation;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const controller = new AbortController();
+    pending = controller;
 
     // 异步触发命名，不 await —— 不阻塞 agent 启动
     const prompt = event.prompt;
@@ -46,11 +58,19 @@ export default function (pi: ExtensionAPI) {
         const result = await modelRegistry.complete(model, {
           systemPrompt: "用简短的标题概括用户请求（不超过 15 个字）。只输出标题，不要多余内容。",
           messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
-        });
+        }, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]), maxTokens: 128 });
         const title = extractTitle(result);
-        if (title) pi.setSessionName(title);
+        if (title && !controller.signal.aborted && currentGeneration === generation &&
+            ctx.sessionManager.getSessionId() === sessionId && !pi.getSessionName()) {
+          pi.setSessionName(title);
+        }
       } catch {
         // API 失败时静默跳过
+      } finally {
+        if (currentGeneration === generation) {
+          namingInFlight = false;
+          pending = undefined;
+        }
       }
     })();
   });
@@ -63,7 +83,9 @@ function extractTitle(msg: { content: Array<{ type: string; text?: string }> }):
     .map((c) => c.text ?? "")
     .join("")
     .replace(/["「」『』]/g, "")
+    .replace(/\s+/g, " ")
     .trim();
   if (!text) return undefined;
-  return text.length <= 25 ? text : text.slice(0, 25) + "…";
+  const characters = Array.from(text);
+  return characters.length <= 25 ? text : characters.slice(0, 25).join("") + "…";
 }

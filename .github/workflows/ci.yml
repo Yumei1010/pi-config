@@ -22,3 +22,6 @@ jobs:
 
       - name: TypeScript typecheck
         run: npm run typecheck
+
+      - name: Extension regression tests
+        run: npm test

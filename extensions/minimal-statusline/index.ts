@@ -53,6 +53,8 @@ export default function (pi: ExtensionAPI) {
           const promptTokens = u.input + u.cacheRead + u.cacheWrite;
           if (promptTokens > 0) {
             next.cacheHitRate = (u.cacheRead / promptTokens) * 100;
+          } else {
+            next.cacheHitRate = undefined;
           }
         } else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
           const u = entry.message.usage;
@@ -112,13 +114,13 @@ export default function (pi: ExtensionAPI) {
     if (stats.cost > 0) {
       ctx.ui.setStatus("s6", t.fg("warning", `$${stats.cost.toFixed(3)}`));
     } else {
-      ctx.ui.setStatus("s6", undefined as any);
+      ctx.ui.setStatus("s6", undefined);
     }
   }
 
   function clear(ctx: ExtensionContext) {
     for (const k of ["s1", "s2", "s3", "s4", "s5", "s6"] as const) {
-      ctx.ui.setStatus(k, undefined as any);
+      ctx.ui.setStatus(k, undefined);
     }
   }
 
@@ -135,4 +137,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (_event, ctx) => clear(ctx));
+  pi.on("model_select", (_event, ctx) => render(ctx));
+  pi.on("session_compact", (_event, ctx) => { scanHistory(ctx); render(ctx); });
+  pi.on("session_tree", (_event, ctx) => { scanHistory(ctx); render(ctx); });
 }

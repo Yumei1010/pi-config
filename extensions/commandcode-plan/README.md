@@ -47,7 +47,7 @@ key 查找顺序：`COMMAND_CODE_API_KEY` / `COMMANDCODE_API_KEY` → `~/.pi/age
 | `/commandcode-plan list` | 列出可用 / 不可用模型及原因 |
 | `/commandcode-plan refresh` | 就地重新探测，完成后 `/reload` 生效 |
 
-改了快照要 `/reload` 或重开 pi——过滤发生在扩展工厂里，每个进程只算一次。
+改了快照要 `/reload` 或重开 pi——过滤发生在扩展工厂里，每次加载或重载时重新计算；能识别本扩展生成的 `data:` 地址，更新快照后重载即可重新过滤。
 
 ## 边界与注意
 

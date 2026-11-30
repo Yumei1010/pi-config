@@ -14,8 +14,10 @@
 ## 三重自动维护
 
 1. **上下文 ≥80% 自动保存**：自动触发一轮 LLM 总结写入记忆（要求紧凑快照：progress 3–5 条、completed 只写里程碑、全文 ≤3500 字符），并提醒可安全新开会话（≥95% 红色警告）
-2. **自动变更跟踪**：edit/write 修改的文件记录到 `.pi/changes.json`，新会话注入"最近修改的文件"
+2. **自动变更跟踪**：成功的 edit/write 修改记录到 `.pi/changes.json`，跳过项目外路径与 `.pi/` 配置自身的写入，新会话注入"最近修改的文件"
 3. **模型自主维护**：完成里程碑时 `project_memory` 工具被自动调用（read/search/index/append/rewrite/clear，scope=global/project/all）
+
+`/memory index force` 按每批 40 条顺序重建索引，每次调用内同一条目最多请求一次；模型返回的索引只应用到当前批次中的条目。
 
 ## 检索策略（RAG：条目级索引，v3 起取代分段预算）
 

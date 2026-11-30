@@ -21,7 +21,7 @@ import { join } from "node:path";
 const POLL_INTERVAL_MS = 30_000;
 
 // ── 基础命令 → 中文说明映射（内置 + 已知插件）──────────────
-const CN_MAP: Record<string, string> = {
+const DEFAULT_CN_MAP: Record<string, string> = {
   // 内置交互命令
   help: "帮助",
   model: "切换模型",
@@ -168,17 +168,6 @@ const SUB_CN_MAP: Record<string, string> = {
   "commandcode-zdr off": "关闭零数据保留（CMD_ZDR 环境变量优先）",
 };
 
-/** 尝试精确匹配或带 skill:/模板前缀的 name */
-function lookupCn(name: string): string | undefined {
-  if (CN_MAP[name]) return CN_MAP[name];
-  // skill:foo / template:foo 尝试去掉前缀后的名字直接匹配
-  if (name.includes(":")) {
-    const plain = name.slice(name.indexOf(":") + 1);
-    if (CN_MAP[plain]) return CN_MAP[plain];
-  }
-  return undefined;
-}
-
 /** 内置命令名（用于 /all 的分组展示） */
 const BUILTIN_NAMES = [
   "help", "model", "settings", "thinking", "compact", "tree", "new",
@@ -242,6 +231,19 @@ function translateMcpState(desc: string | undefined): string | undefined {
 }
 
 export default function (pi: ExtensionAPI) {
+  let CN_MAP = { ...DEFAULT_CN_MAP };
+  let generation = 0;
+  /** 尝试精确匹配或带 skill:/模板前缀的 name */
+  function lookupCn(name: string): string | undefined {
+    if (CN_MAP[name]) return CN_MAP[name];
+    // skill:foo / template:foo 尝试去掉前缀后的名字直接匹配
+    if (name.includes(":")) {
+      const plain = name.slice(name.indexOf(":") + 1);
+      if (CN_MAP[plain]) return CN_MAP[plain];
+    }
+    return undefined;
+  }
+
   // 已知命令集合（用于检测新增指令）
   const known = new Set<string>();
   // 用户配置的中文映射（懒加载）
@@ -256,7 +258,8 @@ export default function (pi: ExtensionAPI) {
     try {
       const raw = await readFile(join(cwd, CONFIG_DIR_NAME, "command-cn-map.json"), "utf-8");
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? parsed : {};
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
     } catch {
       return {};
     }
@@ -267,10 +270,13 @@ export default function (pi: ExtensionAPI) {
     try {
       const commands = pi.getCommands();
       const news = commands.filter((c) => !known.has(c.name));
-      for (const c of commands) known.add(c.name);
       if (news.length === 0) return;
 
-      if (!userMap) userMap = await loadUserMap(ctx.cwd);
+      const currentGeneration = generation;
+      const mapping = userMap ?? await loadUserMap(ctx.cwd);
+      if (currentGeneration !== generation) return;
+      userMap = mapping;
+      for (const c of commands) known.add(c.name);
 
       const adopted: string[] = [];
       const untranslated: string[] = [];
@@ -311,6 +317,7 @@ export default function (pi: ExtensionAPI) {
   // session_shutdown 在模块加载时注册一次即可：放到 session_start 里会每开一个会话就往
   // runner 的处理器列表里追加一条，长期使用（/new、/resume、/fork、/reload）会不断膨胀。
   pi.on("session_shutdown", () => {
+    generation += 1;
     if (pollTimer !== undefined) {
       clearInterval(pollTimer);
       pollTimer = undefined;
@@ -318,10 +325,16 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_start", (_event, ctx) => {
+    generation += 1;
+    known.clear();
+    notifiedUntranslated.clear();
+    userMap = null;
+    CN_MAP = { ...DEFAULT_CN_MAP };
     // 立即检测一次 + 定时轮询新增插件指令
     void checkNewCommands(ctx);
     if (pollTimer !== undefined) clearInterval(pollTimer);
     pollTimer = setInterval(() => void checkNewCommands(ctx), POLL_INTERVAL_MS);
+    pollTimer.unref();
 
     ctx.ui.addAutocompleteProvider((current) => ({
       triggerCharacters: ["/"],

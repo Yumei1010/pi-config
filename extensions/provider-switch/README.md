@@ -34,6 +34,8 @@
 
 ## 说明
 
+- `/health` 并发检查三个 models 端点，每个最多等待 10 秒；只展示凭据来源，不输出 Key 前缀。公开模型目录返回成功仅说明目录可达，推理权限仍由实际请求确认。
+- 认证文件路径跟随 Pi 的 agent 目录设置（含 `PI_CODING_AGENT_DIR`），不再检查已移除的配额 Cookie。
 - OpenCode Go 是 OpenAI/Anthropic 兼容 API，基础地址 `https://opencode.ai/zen/go/v1`
 - 各模型按协议自动选择：DeepSeek/Kimi/GLM/Grok 走 `/chat/completions`，Qwen/MiniMax 走 `/messages`，GPT-5.6-Luna 走 `/responses`
 - Command Code 由 `pi-commandcode-provider` 接入（订阅制，端点 `https://api.commandcode.ai/provider/v1`，Claude 系列走 Anthropic `/messages`，其余走 OpenAI `/chat/completions`）；本插件只负责 `/switch` 与 `/health`

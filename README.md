@@ -247,6 +247,7 @@ cd pi-config
 npm install           # 安装依赖（含 typecheck 所需的 devDependencies）
 pi install "$(pwd)"   # 本地路径安装：改动后 /reload 即生效，无需重新安装
 npm run typecheck     # tsc --noEmit
+npm test              # 自定义插件回归测试（临时目录与模拟模型，无真实 API 调用）
 ```
 
 > 本地路径安装不会自动执行 `npm install`，`git pull` 后需手动跑一次。

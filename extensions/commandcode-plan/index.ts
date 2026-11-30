@@ -20,8 +20,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
-import { readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const PROVIDER_ID = "commandcode";
@@ -29,6 +30,8 @@ const DEFAULT_MODELS_URL = "https://api.commandcode.ai/provider/v1/models";
 const SNAPSHOT_FILE = "commandcode-available.json";
 /** 快照超过这个天数就提示重新探测（套餐变动后模型可用性会变） */
 const STALE_DAYS = 14;
+// /reload 会重新求值模块，但环境变量仍在；记录本扩展生成的 URL，避免误判为用户端点。
+const runtime = globalThis as typeof globalThis & { __piConfigCommandcodeModelsUrl?: string };
 
 interface SnapshotModel {
   id: string;
@@ -119,15 +122,26 @@ async function primeProviderCache(models: CachedModel[]): Promise<boolean> {
   } catch {
     // 缓存不存在或不可读：直接写
   }
-  const temporary = `${path}.${process.pid}.tmp`;
-  await writeFile(temporary, payload, { encoding: "utf-8", mode: 0o600 });
-  await rename(temporary, path);
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, payload, { encoding: "utf-8", mode: 0o600 });
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
+  }
   return true;
 }
 
 async function readSnapshot(path: string): Promise<Snapshot> {
   const parsed: unknown = JSON.parse(await readFile(path, "utf-8"));
   if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as Snapshot).models)) {
+    throw new Error("快照格式不合法");
+  }
+  const snapshot = parsed as Snapshot;
+  if (snapshot.version !== 1 || typeof snapshot.checkedAt !== "string" ||
+      !Number.isFinite(Date.parse(snapshot.checkedAt)) ||
+      !snapshot.models.every((m) => m && typeof m.id === "string" && m.id.length > 0 && typeof m.ok === "boolean")) {
     throw new Error("快照格式不合法");
   }
   return parsed as Snapshot;
@@ -148,6 +162,10 @@ function probeScriptPath(): string | undefined {
 }
 
 export default async function (pi: ExtensionAPI) {
+  if (runtime.__piConfigCommandcodeModelsUrl === process.env.COMMANDCODE_MODELS_URL) {
+    delete process.env.COMMANDCODE_MODELS_URL;
+  }
+  delete runtime.__piConfigCommandcodeModelsUrl;
   const path = snapshotPath();
   const url = modelsUrl();
 
@@ -192,6 +210,7 @@ export default async function (pi: ExtensionAPI) {
       const primed = await primeProviderCache(cached);
 
       process.env.COMMANDCODE_MODELS_URL = dataUrl({ object: "list", data: kept });
+      runtime.__piConfigCommandcodeModelsUrl = process.env.COMMANDCODE_MODELS_URL;
       applied = { checkedAt: snapshot.checkedAt, kept: kept.length, total: catalog.length, primed };
     } catch (error) {
       skipped = error instanceof Error ? error.message : String(error);
