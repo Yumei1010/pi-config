@@ -32,7 +32,7 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 | **minimal-statusline** | 极简多彩状态栏（模型/上下文/Token/费用/缓存命中） | [README](extensions/minimal-statusline/README.md) |
 | **commandcode-plan** | Command Code 套餐过滤：模型列表只留当前套餐可用的模型 | [README](extensions/commandcode-plan/README.md) |
 | **provider-switch** | DeepSeek / OpenCode Go / Command Code 模型切换 | [README](extensions/provider-switch/README.md) |
-| **project-memory** | 两级记忆知识库 + 条目级检索（BM25 + LLM 语义索引）+ GitHub 私有仓库云同步 | [README](extensions/project-memory/README.md) |
+| **project-memory** | 两级记忆知识库 + 模型协作切片 + SQLite 入库 + BM25（可选向量混合检索） + GitHub 私有仓库云同步 | [README](extensions/project-memory/README.md) |
 | **command-chinese** | 指令说明汉化 + /all 指令一览 | [README](extensions/command-chinese/README.md) |
 | **session-auto-name** | 自动提取首条消息作为会话名称 | [README](extensions/session-auto-name/README.md) |
 

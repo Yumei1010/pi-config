@@ -1,0 +1,41 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cloudPush } from "../extensions/project-memory/lib/sync.ts";
+
+test("cloud push exports only Markdown sources to a bare remote without SQLite caches", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-cloud-export-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const agent = join(dir, "agent");
+  const project = join(dir, "sample");
+  const remote = join(dir, "remote.git");
+  const repo = join(agent, "memory-cloud");
+  const git = (args, cwd = dir) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  await mkdir(agent); await mkdir(join(project, ".pi"), { recursive: true });
+  process.env.PI_CODING_AGENT_DIR = agent;
+  git(["init", "--bare", remote]);
+  git(["clone", remote, repo]);
+  git(["-c", "user.name=Test", "-c", "user.email=test@local", "commit", "--allow-empty", "-m", "init"], repo);
+  git(["push", "-u", "origin", "HEAD"], repo);
+  await writeFile(join(agent, "memory-cloud.json"), JSON.stringify({ repoUrl: remote, autoSync: false }));
+  const global = "## 备注 (notes)\n- 全局事实\n";
+  const local = "## 目标 (goal)\n- 项目事实\n";
+  await writeFile(join(agent, "memory.md"), global);
+  await writeFile(join(project, ".pi/memory.md"), local);
+  const result = await cloudPush(project);
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(git(["ls-tree", "-r", "--name-only", "HEAD"], repo).split("\n"), ["global.md", "projects/sample/memory.md"]);
+  assert.equal(await readFile(join(repo, "global.md"), "utf8"), global);
+  assert.equal(await readFile(join(repo, "projects/sample/memory.md"), "utf8"), local);
+  assert.equal(git(["rev-parse", "HEAD"], repo), git(["rev-parse", "HEAD"], remote));
+  assert.equal((await cloudPush(project)).ok, true);
+  assert.equal(git(["status", "--porcelain"], repo), "");
+});

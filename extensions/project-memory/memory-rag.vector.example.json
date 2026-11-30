@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "endpoint": "http://127.0.0.1:11434/v1/embeddings",
+  "model": "your-embedding-model",
+  "dimensions": 1024,
+  "revision": "1",
+  "minSimilarity": 0.5,
+  "queryTimeoutMs": 1500,
+  "mode": "vector"
+}
