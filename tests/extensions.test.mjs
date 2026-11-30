@@ -184,7 +184,7 @@ test("health checks run concurrently and do not expose credentials or obsolete c
   const pending = [];
   t.mock.method(globalThis, "fetch", () => new Promise((resolve) => pending.push(resolve)));
   const check = h.commands.get("health").handler("", h.ctx);
-  for (let i = 0; i < 100 && pending.length < 3; i++) await tick();
+  for (let i = 0; i < 200 && pending.length < 3; i++) await new Promise((resolve) => setTimeout(resolve, 5));
   const count = pending.length;
   pending.forEach((resolve) => resolve(new Response("{}")));
   assert.equal(count, 3);
