@@ -117,16 +117,18 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 - **`StringEnum` 的静态类型会退化**（1.5.x 起）：`@earendil-works/pi-ai` 的 `StringEnum()` 现在返回 pi-schema 的 `Schema<T>`，嵌进 TypeBox 的 `Type.Object` 后 `Static` 推断成 `{}`（运行期 schema 仍是 `{type:"string",enum:[…]}`，发给模型的没变）。`project-memory` 因此在读 `params.section` 的地方断言成 `(typeof SECTIONS)[number]`；写新工具时同样要补一句断言。另：pi-ai 不再 re-export TypeBox，扩展里继续 `import { Type } from "typebox"`。
 - **1.5.1 的两处破坏性**：`GrepOperations.readFile` 不再用于上下文行（字段保留但废弃，需要远端搜索就覆盖 grep 的 `execute()`）；OpenAI 兼容模型在「会话用过工具、但当前把工具全关」时不再发送 `"tools": []`（vLLM 0.20+ 会因此 400），需要旧行为的代理在 `models.json` 里设 `compat.requiresToolsWithToolHistory`。同一版本里 `cacheWarming` 默认从 `streaming` 改为 `idle`；Anthropic 直连默认启用 message threads（Command Code 是自定义 baseUrl，不受影响）。
 - **1.6.0 的破坏性只影响扩展组件**：`render()` 现在返回 `readonly string[]`，`Container` 在子节点未变时会**返回同一个缓存数组**——就地修改渲染结果（含 `Container` 子类里的 `super.render()`、嵌入组件的输出）必须先复制。本仓库 5 个扩展都没用组件 API（`minimal-statusline` 里的 `render()` 是自己的内部函数），不受影响。其余变化：`find` 的路径模式改为相对搜索目录（`src/*.ts` 不再匹配 `pkg/src/a.ts`）；Anthropic message threads 扩展到任何 baseUrl 在 api.anthropic.com 的 provider；`openai`/`azure`/`openai-codex` 默认模型换成 `gpt-6.2-sol`（新增 `gpt-6.2-astra`，两者都不支持 thinking `off`）；llama.cpp 扩展默认端口改 9931。
+- **1.7.0–1.9.1 只有一处需要留意**：1.8.0 起 `getShellConfig()` 在 Windows Git Bash 下返回 `commandTransport: "env"`，扩展 spawn 时要把命令放进 `SHELL_COMMAND_ENV_VAR` 指定的环境变量、而不是拼进 `args`（照旧拼会直接报错）。本仓库扩展全部用 `node:child_process` 的 `execFile("git", …)` 直连（`extensions/project-memory/lib/sync.ts`、`extensions/commandcode-plan`），不经过 shell transport，不受影响。同版本还改了 `SessionManager.open(path)` 不带 `sessionDir` 时 `/new`、`/fork`、`/clone` 落到会话 cwd 的默认目录（本仓库未调用），并把 `openrouter-images` 重命名为 `openrouter-chat-images`（本仓库不用 OpenRouter 图片模型）。1.7.0 移除了安装遥测设置（`getEnableInstallTelemetry`/`setEnableInstallTelemetry`/`PI_TELEMETRY`）和 `showCacheMissNotices`（拆成 `notices.*` 四项），本仓库均未引用。1.9.0 起 codemode 描述缩短、新增 `api()` 查询与 `pi.getAllTools()` 的 `outputSchema`，属附加变化。
 
 ### 刻意锁定不升级的依赖
 
 - **`@narumitw/pi-subagents` 锁在 1.0.2**。上游 2.x/3.x 是推倒重写：`subagent_auto`（自主工作流规划）在 2.0 被移除，3.0 起只剩 `subagent_spawn/inspect/cancel/wait/send` 五个工具并删掉 `/subagents` 命令，`subagent`（workflow / panel / verifiedExecution）、`subagent_consult`、`subagent_mailbox`、`subagent_manage` 全部消失。本环境依赖 1.0.2 的委派套件，所以在升级前先对比工具表，别只看 `npm outdated` 的版本号。
   - **1.0.2 在 pi 0.99 上仍然可用**（2026-09-30 复核）：源码未用已删除的 `shouldStopAfterTurn`，也没再赋值 `agent.state.messages`，而是用 `SessionManager.inMemory`，监听的事件（`agent_settled` / `agent_start` / `context` / `model_select` / `session_*` / `tool_result`）在 0.99 全部健在；实测工具套件正常注册。
   - **2026-11-20 再复核（pi 1.6.0 / subagents 4.1.0）**：结论不变。1.x 就到 1.0.2，2.x 换成 `subagent_await`/`subagent_peer` 并去掉阻塞式 `subagent`，3.0 起自述「legacy retained follow-ups、`subagent_mailbox`、`subagent_consult`、custom agent catalogs、advanced orchestration 均无替代方案」，连 `~/.pi/agent/agents/*.md` 里的自定义代理都不再支持；4.0 又把 `tools` 改成按名字精确选（省略 `tools` 等于不给任何内置工作工具）。保持 1.0.2。
+  - **2026-12-11 再复核（pi 1.9.1 / subagents 4.2.0）**：结论仍是不升。`pi --list-models --offline` 启动无报错，当前会话的工具表里 `subagent`、`subagent_auto`、`subagent_consult`、`subagent_mailbox`、`subagent_manage`、`subagent_spawn` 全套委派工具都在；源码未用 `getShellConfig`，也没有 1.7–1.9 的其他变更点。
 
 ### Command Code 接入
 
-Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.8.7 快照 105 个；本机 `--list-models` 可见 **65 个**——套餐过滤后的数量，见下节）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
+Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.8.9 快照 108 个；本机 `--list-models` 可见 **63 个**——套餐过滤后的数量，见下节）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
 
 > 0.8.0 是破坏性版本：`403 upgrade_required` 不再回退到 `/alpha/generate`，只走 Provider API（GOAT / Pro / Max 套餐都带 Provider API 权限），请求级超时与重试交给 pi 宿主；同时新增 `/commandcode-endpoint <模型id> auto|responses|chat-completions`（按模型固定走哪条 wire，存 `commandcode-routing.json`）和 `/commandcode-diagnostics`（可分享的诊断报告，只含状态与耗时、不含 prompt/凭据）。
 >
