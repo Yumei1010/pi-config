@@ -2,7 +2,7 @@
 /**
  * 探测 Command Code 当前套餐真正可用的模型，写入 `~/.pi/agent/commandcode-available.json`。
  *
- * 背景：`/provider/v1/models` 返回的是**全部**模型（105 个），不管你的套餐含不含；
+ * 背景：`/provider/v1/models` 返回的是**全部**模型，不管你的套餐含不含；
  * 套餐外模型只会在真正推理时回 403 `MODEL_NOT_IN_PLAN`。pi 的模型选择器没法过滤，
  * 所以由 `extensions/commandcode-plan` 在启动时读这份快照，只把可用模型交给 provider。
  *
@@ -30,7 +30,13 @@ const onlyArg = args.find((a) => a.startsWith("--ids="));
 const onlyIds = onlyArg ? onlyArg.slice("--ids=".length).split(",").map((s) => s.trim()).filter(Boolean) : undefined;
 
 const apiBase = (process.env.COMMANDCODE_API_BASE ?? DEFAULT_API_BASE).replace(/\/+$/, "");
-const modelsUrl = process.env.COMMANDCODE_MODELS_URL ?? `${apiBase}/models`;
+// pi 会话内的 commandcode-plan 会把 COMMANDCODE_MODELS_URL 设成过滤后的 data: URL；
+// 探测必须对着真实目录，否则只能看到上一份快照里的模型。
+const envModelsUrl = process.env.COMMANDCODE_MODELS_URL;
+if (envModelsUrl?.startsWith("data:")) {
+  console.warn("忽略 COMMANDCODE_MODELS_URL 的 data: 目录（来自 pi 会话内的 commandcode-plan），改从真实 API 探测");
+}
+const modelsUrl = envModelsUrl && !envModelsUrl.startsWith("data:") ? envModelsUrl : `${apiBase}/models`;
 const snapshotPath = process.env.COMMANDCODE_AVAILABLE_CACHE ?? join(homedir(), ".pi", "agent", "commandcode-available.json");
 
 async function readApiKey() {

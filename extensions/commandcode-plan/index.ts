@@ -1,7 +1,7 @@
 /**
  * Command Code 套餐过滤（commandcode-plan）
  *
- * 背景：`/provider/v1/models` 返回的是 **全部** 模型（当前 105 个），与你的套餐无关；
+ * 背景：`/provider/v1/models` 返回的是 **全部** 模型（当前 115 个），与你的套餐无关；
  * 套餐外的模型只在真正推理时回 403 `MODEL_NOT_IN_PLAN`。pi 的模型选择器没有「隐藏模型」
  * 能力（`models.json` 只能覆盖、不能删除），所以这里在**provider 注册之前**换掉模型目录：
  *
@@ -230,7 +230,7 @@ export default async function (pi: ExtensionAPI) {
           ctx.ui.notify("找不到探测脚本 scripts/commandcode-plan-probe.mjs", "error");
           return;
         }
-        ctx.ui.notify("正在探测套餐可用模型（105 个最小请求，约 30–60 秒）…", "info");
+        ctx.ui.notify("正在探测套餐可用模型（每个模型一个最小请求，约 30–60 秒）…", "info");
         await new Promise<void>((resolve) => {
           execFile(
             process.execPath,

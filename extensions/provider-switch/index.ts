@@ -19,7 +19,7 @@
  *     pi-commandcode-provider 的 "commandcode" 指向同一个上游（api.commandcode.ai/provider/v1）
  *     却各自维护模型清单，容易混淆且连接不稳，现已统一用上游维护的 commandcode。
  *     （auth.json 里的 command-code 条目仍被 pi-commandcode-provider 当作凭据回退源读取。）
- *   - TokenRhythm（基元律动）provider 与其 /sync-models 命令已于 2026-09-16 移除
+ *   - TokenRhythm（基元律动）provider 与 /sync-models 命令已于 2026-09-16 移除
  *     （免费额度用尽，不再使用）；如需恢复请查 git 历史。
  *   - 历史遗留：pi 0.86 的 transcript 规范化曾让 pi-commandcode-provider 0.7.0 丢掉系统提示词
  *     与工具声明，当时在本插件里加过一个「附加式垫片」；上游 0.7.3 已自带同一适配
@@ -271,10 +271,6 @@ export default function (pi: ExtensionAPI) {
     description: "检查各 provider 的认证与连通性",
     handler: async (_args, ctx) => {
       const lines: string[] = ["🔍 Provider 健康检查\n"];
-      // 兼容旧版残留：TokenRhythm provider 已于 2026-09-16 移除（免费额度用尽）
-      if (ctx.model?.provider === "tokenrhythm") {
-        lines.push("⚠️ 当前模型仍指向已移除的 tokenrhythm，请用 /switch 切到其他 provider\n");
-      }
       // commandcode = 捆绑的 pi-commandcode-provider（OAuth /login）注册的 provider
       const providers = ["deepseek", "opencode-go", "commandcode"];
 
