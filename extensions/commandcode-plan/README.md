@@ -4,7 +4,7 @@
 
 ## 问题
 
-`GET /provider/v1/models` 返回的是全量目录（2026-11-23 为 105 个），与你的套餐无关。套餐外的模型只在真正推理时回：
+`GET /provider/v1/models` 返回的是全量目录（2026-12-16 为 115 个），与你的套餐无关。套餐外的模型只在真正推理时回：
 
 ```json
 {"message":"MODEL_NOT_IN_PLAN: GPT-5.4 available in Pro and above plans or extra on demand usage",
@@ -25,14 +25,16 @@ pi-commandcode-provider 的两个数据源都被接管（**在它注册 provider
 ```json
 {
   "version": 1,
-  "checkedAt": "2026-11-23T04:07:42.436Z",
+  "checkedAt": "2026-12-16T06:32:11.941Z",
   "source": "https://api.commandcode.ai/provider/v1/models",
-  "totals": { "catalog": 105, "available": 65 },
+  "totals": { "catalog": 115, "available": 72 },
   "models": [{ "id": "deepseek/deepseek-v4.1-flash", "ok": true, "status": 200, "code": "ok" }]
 }
 ```
 
 快照由 `scripts/commandcode-plan-probe.mjs` 生成：对每个模型发一个 `max_tokens=16` 的最小请求，按返回码分类（`ok` / `not_in_plan(Pro and above)` / `upstream_refused` / `region_unavailable` / `not_found` / `bad_request`）。403 不计费，通过的请求成本可忽略；6 路并发，全量约 30–60 秒。
+
+> 在 pi 会话的 bash 里跑时，环境里已有本扩展注入的 `COMMANDCODE_MODELS_URL`（过滤后的 `data:` URL）；脚本会忽略它并改对真实 API 探测，否则只能看到上一份快照里的模型。
 
 key 查找顺序：`COMMAND_CODE_API_KEY` / `COMMANDCODE_API_KEY` → `~/.pi/agent/auth.json` → `~/.commandcode/auth.json` → `~/.omp/agent/auth.json`。**pi 的凭据库排在最前**——`~/.commandcode/auth.json` 里经常留着官方 CLI 的旧 key，先读它会让探测全 401。
 

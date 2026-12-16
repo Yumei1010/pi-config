@@ -5,7 +5,7 @@
 ## 功能
 
 1. **补全汉化**：输入 `/` 时，命令补全列表的每条说明替换为中文
-2. **二级/三级指令汉化**：子命令/参数补全（如 `/mcp login`、`/memory cloud push`、`/sync use`）的说明也替换为中文，支持多级回退匹配
+2. **二级/三级指令汉化**：子命令/参数补全（如 `/mcp login`、`/memory cloud push`）的说明也替换为中文，支持多级回退匹配
 3. **MCP 状态文本汉化**：`/mcp login|logout|reconnect <服务器名>` 的补全说明是 pi 内置 MCP 扩展的 `describeState()` 输出（`connected · 46 tools`、`needs sign-in`、`failed: …`），不在命令表里，由 `translateMcpState()` 在补全阶段换算成「已连接 · 46 个工具」等中文。状态换算优先于 `SUB_CN_MAP` 回退，否则 `login <server>` 会被误匹配成 `mcp login` 的通用说明
 4. **`/all` 命令**：列出全部指令 + 中文说明一览，并展示每个命令的二级/三级指令说明
 5. **自动汉化钩子**：检测到新增插件注册的新指令时自动处理
@@ -25,9 +25,9 @@
 
 - 用户映射只接受字符串说明，并在切换会话时重新加载；不同项目与插件实例之间的动态翻译互不污染。
 
-- 内置映射 46 条（内置命令 + 本仓库扩展 + plan-mode / subagents / chrome-devtools / lsp / sync / btw / caffeinate / wait-what / retry + web-access / commandcode-provider）
-- 二级/三级指令映射 71 条（plan / chrome-devtools / sync / caffeinate / subagents / memory / switch / mcp、commandcode-* 等）
-- 同步范围提醒：插件升级后要对着上游的**命令表源码**（如 pi-sync 的 `src/commands/command.ts`、plan-mode 的 `src/command.ts`）核一遍，新增子命令（例：sync 0.53 的 `conflicts`、caffeinate 的 6 个子命令）不会自动落进映射表
+- 内置映射 45 条（内置命令 + 本仓库扩展 + plan-mode / subagents / btw / caffeinate / wait-what + web-access / commandcode-provider）
+- 二级/三级指令映射 53 条（plan / caffeinate / subagents / memory / switch / mcp、commandcode-* 等）
+- 同步范围提醒：插件升级后要对着上游的**命令表源码**（如 plan-mode 的 `src/command.ts`）核一遍，新增子命令（例：caffeinate 的 6 个子命令）不会自动落进映射表
 - 重新计数（数字会随插件增减漂移，改完顺手核一下）：
   ```bash
   node -e 'const t=require("fs").readFileSync("extensions/command-chinese/index.ts","utf8");for(const n of ["DEFAULT_CN_MAP","SUB_CN_MAP"]){const s=t.indexOf("const "+n),e=t.indexOf("\n};",s);console.log(n,(t.slice(s,e).match(/^\s{2}(?:"[^"]+"|[A-Za-z0-9_-]+)\s*:/gm)||[]).length)}'

@@ -1,6 +1,6 @@
 # Pi 开发环境配置
 
-本仓库是一个 **pi package**：6 个自定义插件 + 10 个依赖插件捆绑发布，一条命令在新电脑上复刻完整 Pi 编码助手配置。
+本仓库是一个 **pi package**：6 个自定义插件 + 8 个依赖插件捆绑发布，一条命令在新电脑上复刻完整 Pi 编码助手配置。
 
 ## 安装
 
@@ -52,15 +52,15 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 
 ## 捆绑依赖插件
 
-- 8 个 Narumiruna 插件：plan-mode / subagents / lsp / chrome-devtools / retry / btw / caffeinate / wait-what
+- 6 个 Narumiruna 插件：plan-mode / subagents / retry / btw / caffeinate / wait-what
 - pi-web-access（含动态工具激活，见下）
 - pi-commandcode-provider（Command Code 的 provider，见下方「Command Code 接入」）
 
 依赖版本在 `package.json` 中精确锁定。升级方式：改版本号 → `npm install` → 提交推送 → 各机器执行 `pi update --extensions`。
 
-### 已移除的依赖插件（2026-09-30）
+### 已移除的依赖插件（2026-09-30 / 2026-12-16）
 
-插件去留**用数据说话**：扫 `~/.pi/agent/sessions/**/*.jsonl` 统计工具调用（70 个会话文件、全历史）。注意两类无法从会话里量出来，不能只凭「0 次调用」砍：**斜杠命令**（pi 不把命令名写进 session）与**事件型插件**（retry / caffeinate / 状态栏）。
+插件去留**用数据说话**：扫 `~/.pi/agent/sessions/**/*.jsonl` 统计工具调用（93 个会话文件；2026-12-16 复核时 53 个为 2026-10-01 之后）。注意两类无法从会话里量出来，不能只凭「0 次调用」砍：**斜杠命令**（pi 不把命令名写进 session）与**事件型插件**（retry / caffeinate / 状态栏）。
 
 | 已移除 | 理由 |
 |---|---|
@@ -70,8 +70,10 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 | `@narumitw/pi-github-pr` | 全历史 0 次调用（命令型，无上下文开销，但也不维护了） |
 | `pi-mcp-adapter` | `mcp`/`mcpScript` 全历史 **1 次**调用；从未配过 MCP 服务器；pi 0.99 内置 `/mcp` + `mcp.json` 已覆盖普通用法（连带 `mcp-scripting` skill 一并移除） |
 | `@narumitw/pi-sync` | 本机从未配置同步（无 `~/.pi/agent/pi-sync.json`），却每次会话启动刷 `pi-sync recovery required: Synchronization engine host is not configured.`：0.65.0 的 daemon 引擎宿主是**模块级单例**（`dist/daemon/dist/engine/host.js` 的 `let host`），而 pi 用 `createJiti(..., { moduleCache: false })` 加载扩展，同一 `.js` 被再次 import 会重新求值 ⇒ 工厂配置的实例 #1 与后续动态 chunk 拿到的实例 #2 不是同一个，`engineHost()` 直接抛错（已用 pi 的 jiti 配置实测复现：同一进程内 `host.js` 被执行 3 次、第二个实例 `getEngineRoot()` 抛该错） |
+| `@narumitw/pi-lsp`（2026-12-16） | 全历史 **4 次** `lsp_diagnostics` 调用，结果全是 `Skipped unavailable default LSP server(s): biome, ty, ruff, …`（本机未装任何语言服务器），`lsp_fix` 从未调用；两个工具却每轮常驻上下文。无 `lsp` 配置文件、无有效输出 |
+| `@narumitw/pi-chrome-devtools`（2026-12-16） | 全历史 **0 次**真实使用（所有 `chrome_devtools` 字符串都来自扩展启动时的 activation-provenance 记录与统计脚本自身），无 Chrome 调试配置；删掉省包体与启动加载 |
 
-保留：chrome-devtools（26 次）、web-access（42 次）、subagents（21 次）、lsp（2 次，按需）、plan-mode（83 条 `plan-mode-state` 条目 ⇒ 在用）、btw / wait-what / retry / caffeinate（命令或事件型，无法测量且无每轮开销）。
+保留：web-access（42 次）、subagents（21 次）、plan-mode（83 条 `plan-mode-state` 条目 ⇒ 在用）、commandcode-provider（provider 本身）、btw / wait-what / retry / caffeinate（命令或事件型，无法测量且无每轮开销）。
 
 ### 与 pi 内置能力的重叠
 
@@ -79,8 +81,8 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 
 - **内置 MCP 已能代替 pi-mcp-adapter**：配 `~/.pi/agent/mcp.json`（或项目 `.pi/mcp.json`）后用 `/mcp` 管理、`pi mcp add|remove|list|login|logout` 命令行管理；服务器工具暴露成 `mcp__<server>__<tool>`，可用 `exposure` 控制何时进上下文，需要批量调用时用内置 codemode。上游适配器（3.x）自己也改用自己的 `mcp-adapter.json`、命令改叫 `/mcp-adapter`，就是为了和内置 MCP 共存——本仓库不再捆绑它。
 - **pi-web-access 0.30+** 默认改成「动态工具激活」：新会话只暴露一个 `web_enable`，模型调用后才出现 `web_search` / `fetch_content` / `source_check` 等（节省每轮上下文）。想回到「一开始就全量可用」，在 `~/.pi/agent/web-search.json` 写 `{ "toolActivation": "eager" }` 并重启 pi。
-- **工具暴露方式（`exposure`）**：pi 0.99+ 扩展可让工具不直接声明给模型，而是走 `codemode` / `deferred` / `hidden`。**chrome-devtools 0.54.0 起默认就是 `codemode`**：7 个 `chrome_devtools_*` 不再进模型工具表，需通过内置 codemode 脚本调用；而 codemode 默认不激活，所以要么在 `settings.json` 加 `{ "defaultTools": ["+codemode"] }`（推荐，顺带解锁 MCP/未来插件），要么用 `/chrome-devtools` → Browser settings → Tool mode 改成 `direct`（退回每个工具常驻上下文）或 `lazy`。没配的话工具会静默消失，只在启动时提示一次。
-- 本仓库其余插件（lsp / plan-mode / subagents / web-access / commandcode-provider）仍直接声明工具，未受影响。
+- **工具暴露方式（`exposure`）**：pi 0.99+ 扩展可让工具不直接声明给模型，而是走 `codemode` / `deferred` / `hidden`（chrome-devtools 0.54 曾默认 `codemode`，该插件已于 2026-12-16 移除）。兼容此模式的通用设置是 `settings.json` 的 `{ "defaultTools": ["+codemode"] }`（本机已配，顺带解锁 MCP）。
+- 本仓库其余插件（plan-mode / subagents / web-access / commandcode-provider）仍直接声明工具。
 
 ### 已配置的 MCP 服务器（2026-10-08）
 
@@ -118,6 +120,7 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 - **1.5.1 的两处破坏性**：`GrepOperations.readFile` 不再用于上下文行（字段保留但废弃，需要远端搜索就覆盖 grep 的 `execute()`）；OpenAI 兼容模型在「会话用过工具、但当前把工具全关」时不再发送 `"tools": []`（vLLM 0.20+ 会因此 400），需要旧行为的代理在 `models.json` 里设 `compat.requiresToolsWithToolHistory`。同一版本里 `cacheWarming` 默认从 `streaming` 改为 `idle`；Anthropic 直连默认启用 message threads（Command Code 是自定义 baseUrl，不受影响）。
 - **1.6.0 的破坏性只影响扩展组件**：`render()` 现在返回 `readonly string[]`，`Container` 在子节点未变时会**返回同一个缓存数组**——就地修改渲染结果（含 `Container` 子类里的 `super.render()`、嵌入组件的输出）必须先复制。本仓库 5 个扩展都没用组件 API（`minimal-statusline` 里的 `render()` 是自己的内部函数），不受影响。其余变化：`find` 的路径模式改为相对搜索目录（`src/*.ts` 不再匹配 `pkg/src/a.ts`）；Anthropic message threads 扩展到任何 baseUrl 在 api.anthropic.com 的 provider；`openai`/`azure`/`openai-codex` 默认模型换成 `gpt-6.2-sol`（新增 `gpt-6.2-astra`，两者都不支持 thinking `off`）；llama.cpp 扩展默认端口改 9931。
 - **1.7.0–1.9.1 只有一处需要留意**：1.8.0 起 `getShellConfig()` 在 Windows Git Bash 下返回 `commandTransport: "env"`，扩展 spawn 时要把命令放进 `SHELL_COMMAND_ENV_VAR` 指定的环境变量、而不是拼进 `args`（照旧拼会直接报错）。本仓库扩展全部用 `node:child_process` 的 `execFile("git", …)` 直连（`extensions/project-memory/lib/sync.ts`、`extensions/commandcode-plan`），不经过 shell transport，不受影响。同版本还改了 `SessionManager.open(path)` 不带 `sessionDir` 时 `/new`、`/fork`、`/clone` 落到会话 cwd 的默认目录（本仓库未调用），并把 `openrouter-images` 重命名为 `openrouter-chat-images`（本仓库不用 OpenRouter 图片模型）。1.7.0 移除了安装遥测设置（`getEnableInstallTelemetry`/`setEnableInstallTelemetry`/`PI_TELEMETRY`）和 `showCacheMissNotices`（拆成 `notices.*` 四项），本仓库均未引用。1.9.0 起 codemode 描述缩短、新增 `api()` 查询与 `pi.getAllTools()` 的 `outputSchema`，属附加变化。
+- **1.10.0**：`codemode` 的 `reachesTools` 不再返回任何工具（扩展若在 `tool_call` handler 里晚注册工具，需改用 `pi.registerPendingNamespace()` 声明）；codemode 脚本不再开机就等 MCP 服务器（改为 pending namespace，只等真正命名到的服务器）；regular 模式长 transcript 渲染提速。本仓库未用 `reachesTools`、没注册延迟工具，无影响；typebox 仍为 1.3.27。
 
 ### 刻意锁定不升级的依赖
 
@@ -128,7 +131,7 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 
 ### Command Code 接入
 
-Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.8.9 快照 108 个；本机 `--list-models` 可见 **63 个**——套餐过滤后的数量，见下节）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
+Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.8.10 快照 115 个；本机 `--list-models` 可见 **72 个**——套餐过滤后的数量，见下节）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
 
 > 0.8.0 是破坏性版本：`403 upgrade_required` 不再回退到 `/alpha/generate`，只走 Provider API（GOAT / Pro / Max 套餐都带 Provider API 权限），请求级超时与重试交给 pi 宿主；同时新增 `/commandcode-endpoint <模型id> auto|responses|chat-completions`（按模型固定走哪条 wire，存 `commandcode-routing.json`）和 `/commandcode-diagnostics`（可分享的诊断报告，只含状态与耗时、不含 prompt/凭据）。
 >
@@ -142,7 +145,7 @@ Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 pr
 
 ### Command Code 套餐过滤（commandcode-plan）
 
-`/provider/v1/models` 返回的是**全部** 105 个模型，与套餐无关；套餐外模型只在真正推理时回 `403 MODEL_NOT_IN_PLAN`。pi 的模型选择器没有「隐藏模型」能力（`models.json` 只能覆盖、不能删），所以由 `extensions/commandcode-plan` 在 provider 注册**之前**换掉目录：
+`/provider/v1/models` 返回的是**全部** 115 个模型，与套餐无关；套餐外模型只在真正推理时回 `403 MODEL_NOT_IN_PLAN`。pi 的模型选择器没有「隐藏模型」能力（`models.json` 只能覆盖、不能删），所以由 `extensions/commandcode-plan` 在 provider 注册**之前**换掉目录：
 
 1. 读可用性快照 `~/.pi/agent/commandcode-available.json`（`scripts/commandcode-plan-probe.mjs` 生成的探测结果）
 2. 拉一次公开模型目录（该端点不需要鉴权），只保留快照里 `ok` 的模型
@@ -150,7 +153,7 @@ Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 pr
 
 刷新快照：`/commandcode-plan refresh`（或 `node scripts/commandcode-plan-probe.mjs`），然后 `/reload`。探测对每个模型发一个 `max_tokens=16` 的最小请求，6 路并发、全量约 30–60 秒；403 不计费，通过的请求成本可忽略。
 
-本机 2026-11-23 快照：**65 / 105 可用**。其余分族：19 个 `Pro 以上`、10 个 `Provider 以上`、2 个 `Max 以上`、4 个上游路由坏（400）、2 个 404、1 个区域不可用、2 个 Claude（CC 漏了套餐门，永久 `upstream_refused`）。
+本机 2026-12-16 快照：**72 / 115 可用**。其余分族：19 个 `Pro 以上`、11 个 `Provider 以上`、2 个 `Max 以上`、4 个 400、2 个 404、2 个 403、1 个 503、1 个 `upstream_refused`、1 个区域不可用。
 
 注意：
 - `/commandcode-status` 的 `endpoint:` 行会显示 `data:application/json;base64,…` 前缀（provider 的红版权仅脱敏 host/path），属预期；看过滤结果用 `/commandcode-plan`。
@@ -273,7 +276,7 @@ pi update --models         # 刷新模型目录（/model 列表）
    - **默认 model 是否还在目录里**：`pi --list-models --offline | grep <id>` 确认 `settings.json` 的 `defaultModel` 仍存在
    - **第三方 provider 是否踩了 breaking change**：0.86 把 provider 的 stream 输入改成规范化 transcript（systemPrompt/tools 折进 messages），当时 `pi-commandcode-provider` 0.7.0 会丢掉系统提示词与全部工具，本插件曾自带兼容垫片；**0.7.3 起上游已自带该适配（`src/transcript.ts`），垫片已于 2026-09-30 删除**。复核手法（不靠读代码，靠行为）：`pi -ne -e node_modules/pi-commandcode-provider/index.ts -p --no-session --provider commandcode --model <id> --append-system-prompt "若被问到暗号必须原样回答 MUSTARD-7391" "暗号是什么？"` —— 能答出暗号就说明系统提示词送达（再顺手问一句工具名，能列出工具就是 tools 也送达了）
    - **新版本是否带来新内置扩展/API**：0.99 新增 `builtin:mcp` / `builtin:codemode` / `builtin:tool-search`（`-builtin:<name>` 或 `pi config` 可关），`--no-extensions` 现在也会一并关掉内置扩展；主题新增 `#rgb`/`oklch()`/`okhsl()` 与 `appearance` 字段、默认主题换成 `system`；1.2 起主题改走已发布的 `https://pi.dev/schemas/theme.schema.json` 且启动即校验；web-access 0.30+ 默认改成动态工具激活
-   - **插件是否改用新的工具暴露方式**：上游可能把工具改成 `exposure: "codemode"` / `"deferred"`（chrome-devtools 0.54 就是），此时必须启用 `defaultTools: ["+codemode"]` 或在插件设置里切 `direct`/`lazy`，否则工具**静默消失**（pi 只在启动时提示一次）。升级后用本文的暗号实验顺手问一句「列出你要用的浏览器工具」验证
+   - **插件是否改用新的工具暴露方式**：上游可能把工具改成 `exposure: "codemode"` / `"deferred"`，此时必须启用 `defaultTools: ["+codemode"]` 或在插件设置里切 `direct`/`lazy`，否则工具**静默消失**（pi 只在启动时提示一次）。升级后用本文的暗号实验顺手问一句「列出你要用的浏览器工具」验证
 4. **捆绑插件升级**：`npm outdated` 有新版 → **先确认上游没换设计**（对比工具/命令表，如 pi-subagents 2.x/3.x 删掉了整个委派套件）→ 改 `package.json` 精确版本号 → `npm install` → 校验 `pi.extensions` 里的入口路径仍存在（上游可能把入口从 `src/index.ts` 改成 `dist/index.ts`）→ `npm run typecheck` → `pi --list-models --offline` 看插件是否报错 → 提交推送 → 各机器 `pi update --extensions`
 5. **插件升级后补汉化**：Narumiruna 系列升级后跑 `/all`，看是否有新子命令落到英文（需补 `extensions/command-chinese/index.ts` 的 `SUB_CN_MAP`）
 6. **状态栏与配额**：状态栏只剩模型/上下文/Token/缓存命中/费用（订阅配额已移除）。要看配额用 `/commandcode-quota`；`配额`相关报错与旧 Cookie 方案都已不存在（`~/.pi/agent/command-code-cookie.txt` 可以删）。
