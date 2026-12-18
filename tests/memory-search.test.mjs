@@ -7,9 +7,48 @@ import { readSnapshot } from "../extensions/project-memory/lib/repository.ts";
 import { loadScopeView, saveIndex } from "../extensions/project-memory/lib/indexing.ts";
 import { writeChanges } from "../extensions/project-memory/lib/files.ts";
 import { retrieveMemories } from "../extensions/project-memory/lib/retrieval.ts";
+import { scoreItems } from "../extensions/project-memory/lib/lexical.ts";
 
 const notes = "## 备注 (notes)\n";
 const ids = async (f) => listEntries(await readSnapshot(f.file)).map((e) => e.id.slice(0, 12));
+
+test("warm BM25 reads current locations and annotations, including identifier components", async (t) => {
+  const f = await fixture(t);
+  await f.write(notes + "- src/cache/IndexBuilder.cs\n- unrelated item\n");
+  const { index } = await loadScopeView(f.project, "project");
+  const items = index.chunks.map((chunk) => ({ scope: "project", chunk }));
+  const run = (query) => scoreItems(items, query);
+  const first = run("builder")[0];
+  assert.equal(first.evidence.expanded, true);
+  assert.deepEqual(first.evidence.fields, ["原文"]);
+  first.evidence.tokens.push("mutated");
+  Object.assign(items[0].chunk, { lineStart: 14, lineEnd: 15, order: 3, sourcePath: "renamed.md" });
+  const next = run("builder")[0];
+  assert.deepEqual(next.evidence.tokens, ["builder"]);
+  assert.equal(next.sourcePath, "renamed.md");
+  assert.equal(next.lineStart, 14);
+  assert.ok(next.score < first.score);
+  assert.deepEqual(run("缓存"), []);
+  items[0].chunk.kw.push("缓存");
+  assert.deepEqual(run("缓存")[0].evidence.fields, ["关键词"]);
+  items[0].chunk.kw.length = 0;
+  items[1].chunk.summary = "缓存策略";
+  assert.deepEqual(run("缓存")[0].evidence.fields, ["摘要"]);
+  items.reverse();
+  assert.equal(run("缓存")[0].text, "unrelated item");
+  items.shift();
+  assert.deepEqual(run("缓存"), []);
+});
+
+test("multi-token ties follow source order, independent of term order and warm-up queries", async (t) => {
+  const f = await fixture(t);
+  await f.write(notes + "- beta\n- alpha\n");
+  const { index } = await loadScopeView(f.project, "project");
+  const items = index.chunks.map((chunk) => ({ scope: "project", chunk: { ...chunk, order: 0 } }));
+  for (const q of ["alpha beta", "beta alpha", "alpha beta"]) {
+    assert.deepEqual(scoreItems(items, q).map((hit) => hit.text), ["beta", "alpha"]);
+  }
+});
 
 test("manual search finds exact Chinese bigrams, embedded paths and the tail of a very long entry", async (t) => {
   const f = await fixture(t);

@@ -11,6 +11,7 @@ import { SECTIONS, SECTION_TITLES, MEMORY_TEMPLATE, appendToSection, parseMemory
 import { readText, readChanges, writeChanges, globalMemoryPath, projectMemoryPath } from "./lib/files.ts";
 import { buildIndex, loadIndex, loadScopeView } from "./lib/indexing.ts";
 import { retrieveMemories, readSection, searchPage, explain } from "./lib/retrieval.ts";
+import { clearLexicalCache } from "./lib/lexical.ts";
 import { maintainIndex } from "./lib/maintenance.ts";
 import { loadRagConfig, ragConfigPath, modelKey } from "./lib/embedding.ts";
 import { readVectors, databasePath, discardDatabase } from "./lib/store.ts";
@@ -41,6 +42,7 @@ export default function (pi: ExtensionAPI) {
   const injected = new MemoryContext();
   const lastRead = new Map<string, string>();
   const afterPurge = (global: boolean) => {
+    clearLexicalCache();
     injected.reset();
     if (!global) sessionChanges.clear();
   };
@@ -97,7 +99,10 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("session_compact", resetContext);
   pi.on("session_tree", resetContext);
-  pi.on("session_shutdown", () => background.abort());
+  pi.on("session_shutdown", () => {
+    background.abort();
+    clearLexicalCache();
+  });
 
   // ── 按当前提问检索式注入（条目级 RAG；不动 system prompt 以保住 prompt 缓存） ──
   pi.on("before_agent_start", async (event, ctx) => {

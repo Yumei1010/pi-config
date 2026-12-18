@@ -1,4 +1,4 @@
-import { SECTION_TITLES } from "./document.ts";
+import { SECTION_TITLES, hashText } from "./document.ts";
 import type { EntryMeta } from "./entries.ts";
 import type { IndexedChunk, MemoryScope } from "./indexing.ts";
 /** 停用词：只去纯功能词，不碰业务词 */
@@ -69,60 +69,96 @@ export interface RetrievedChunk {
  *  IDF 必须在同一语料（两级记忆合在一起）上算，否则小语料（全局 7 条）的分数会被虚假抬高。
  */
 type Corpus = ReadonlyArray<{ scope: MemoryScope; chunk: IndexedChunk }>;
-function scorePass(items: Corpus, query: string, expanded: boolean): RetrievedChunk[] {
-  const terms = (text: string) => tokenize(text, expanded);
-  const queryTokens = [...new Set(terms(query))].slice(0, 96);
-  if (queryTokens.length === 0 || items.length === 0) return [];
+const FIELDS = ["原文", "关键词", "摘要", "章节"];
+const WEIGHTS = [3, 2, 2, 1];
 
-  const wanted = new Set(queryTokens);
-  const docs = items.map(({ scope, chunk }) => {
-    const counts = new Map<string, number>();
-    const fields: string[] = [];
-    const add = (tokens: readonly string[], weight: number, field: string) => {
-      if (tokens.some((t) => wanted.has(t))) fields.push(field);
-      for (const token of tokens) counts.set(token, (counts.get(token) ?? 0) + weight);
-    };
-    add(terms(chunk.text), 3, "原文");
-    if (chunk.kw.length > 0) add(terms(chunk.kw.join(" ")), 2, "关键词");
-    if (chunk.summary) add(terms(chunk.summary), 2, "摘要");
-    add(terms(SECTION_TITLES[chunk.section] ?? chunk.section), 1, "章节");
-    let length = 0;
-    for (const value of counts.values()) length += value;
-    return { scope, chunk, counts, fields, length: length || 1 };
-  });
-
-  const total = docs.length;
-  const avgLength = docs.reduce((sum, doc) => sum + doc.length, 0) / total || 1;
-  const df = new Map<string, number>();
-  for (const doc of docs) {
-    for (const token of queryTokens) if (doc.counts.has(token)) df.set(token, (df.get(token) ?? 0) + 1);
-  }
-
-  const k1 = 1.2;
-  const b = 0.75;
-  const phrase = query.toLowerCase().replace(/\s+/g, " ").trim();
-  const ranked: RetrievedChunk[] = docs.map(({ scope, chunk, counts, fields, length }) => {
-    const base = toHit(scope, chunk);
-    let score = 0;
-    for (const token of queryTokens) {
-      const tf = counts.get(token) ?? 0;
-      if (tf === 0) continue;
-      const n = df.get(token) ?? 0;
-      const idf = Math.log(1 + (total - n + 0.5) / (n + 0.5));
-      score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (length / avgLength))));
-    }
-    // Exact words and short Chinese phrases must survive a small corpus' low IDF.
-    const source = [chunk.text, ...chunk.kw, chunk.summary];
-    const exact = phrase.length >= 2 && source.some((s) => s.toLowerCase().replace(/\s+/g, " ").includes(phrase));
-    if (exact && score > 0) score += 3;
-    // 新鲜度：同章节内越靠前越新
-    score *= 1 + 0.12 / (1 + chunk.order);
-    return { ...base, score, evidence: { bm25: score, exact, expanded, fields, tokens: queryTokens.filter((t) => counts.has(t)) } };
-  });
-
-  return ranked.filter((item) => item.score > 0).sort((left, right) => right.score - left.score);
+interface Posting { position: number; tf: number; fields: number; }
+interface TermIndex {
+  postings: Map<string, Posting[]>;
+  lengths: number[];
+  avgLength: number;
 }
 
+function indexTerms(items: Corpus, expanded: boolean): TermIndex {
+  const postings = new Map<string, Posting[]>();
+  const lengths = items.map(({ chunk }, position) => {
+    let length = 0;
+    const values = [chunk.text, chunk.kw.join(" "), chunk.summary, SECTION_TITLES[chunk.section] ?? chunk.section];
+    for (const [field, value] of values.entries()) {
+      if (!value) continue;
+      for (const term of tokenize(value, expanded)) {
+        const list = postings.get(term) ?? [];
+        if (!list.length) postings.set(term, list);
+        let row = list.at(-1);
+        if (row?.position !== position) {
+          row = { position, tf: 0, fields: 0 };
+          list.push(row);
+        }
+        row.tf += WEIGHTS[field];
+        row.fields |= 1 << field;
+        length += WEIGHTS[field];
+      }
+    }
+    return length || 1;
+  });
+  return { postings, lengths, avgLength: lengths.reduce((a, b) => a + b, 0) / items.length };
+}
+
+// Retain one bounded vocabulary, never hits, locations, entry states or query results.
+// Keywords can change without a Markdown edit. A source hash alone cannot identify the corpus.
+interface Vocabulary { key: string; primary?: TermIndex; expanded?: TermIndex; }
+let cached: Vocabulary | undefined;
+export function clearLexicalCache(): void { cached = undefined; }
+
+function vocabulary(items: Corpus): Vocabulary {
+  let size = 0;
+  for (const { chunk: c } of items) {
+    size += c.text.length + c.section.length + c.summary.length + c.kw.join(" ").length + 16;
+    if (size > 256_000) {
+      clearLexicalCache();
+      return { key: "" };
+    }
+  }
+  const key = hashText(JSON.stringify(items.map(({ chunk: c }) => [c.text, c.kw, c.summary, c.section])));
+  if (cached?.key !== key) cached = { key };
+  return cached;
+}
+
+function scorePass(items: Corpus, query: string, expanded: boolean, vocab: Vocabulary): RetrievedChunk[] {
+  const queryTokens = [...new Set(tokenize(query, expanded))].slice(0, 96);
+  if (!queryTokens.length) return [];
+  const slot = expanded ? "expanded" : "primary";
+  const { postings, lengths, avgLength } = vocab[slot] ??= indexTerms(items, expanded);
+  const matches = new Map<number, { score: number; fields: number; tokens: string[] }>();
+  const k1 = 1.2;
+  const b = 0.75;
+  for (const token of queryTokens) {
+    const rows = postings.get(token);
+    if (!rows) continue;
+    const idf = Math.log(1 + (items.length - rows.length + 0.5) / (rows.length + 0.5));
+    for (const { position, fields, tf } of rows) {
+      const match = matches.get(position) ?? { score: 0, fields: 0, tokens: [] };
+      match.score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (lengths[position] / avgLength))));
+      match.fields |= fields;
+      match.tokens.push(token);
+      matches.set(position, match);
+    }
+  }
+  const phrase = query.toLowerCase().replace(/\s+/g, " ").trim();
+  const ranked: RetrievedChunk[] = [];
+  // Resolve ties in original source order, independent of which query token matched first.
+  for (const [position, { scope, chunk }] of items.entries()) {
+    const match = matches.get(position);
+    if (!match) continue;
+    const fields = FIELDS.filter((_, index) => match.fields & (1 << index));
+    const exact = phrase.length >= 2 && [chunk.text, ...chunk.kw, chunk.summary]
+      .some((s) => s.toLowerCase().replace(/\s+/g, " ").includes(phrase));
+    const score = (match.score + (exact ? 3 : 0)) * (1 + 0.12 / (1 + chunk.order));
+    ranked.push({ ...toHit(scope, chunk), score,
+      evidence: { bm25: score, exact, expanded, fields, tokens: match.tokens } });
+  }
+  return ranked.sort((left, right) => right.score - left.score);
+}
 /** An isolated code or file identifier has stronger evidence than one shared prefix or extension. */
 export function identifierQuery(query: string) {
   const q = query.trim();
@@ -132,11 +168,13 @@ export function identifierQuery(query: string) {
 /** Expanding identifiers changes IDF even for unrelated words. Keep exact-token ranking intact
  * and fill remaining results from a separate component pass. */
 export function scoreItems(items: Corpus, query: string): RetrievedChunk[] {
-  const primary = scorePass(items, query, false);
+  if (!items.length) { clearLexicalCache(); return []; }
+  const vocab = vocabulary(items);
+  const primary = scorePass(items, query, false, vocab);
   if (!/[a-z0-9]/i.test(query)) return primary;
   const key = (hit: RetrievedChunk) => hit.sourcePath + ":" + hit.id;
   const existing = new Set(primary.map(key));
-  const additional = scorePass(items, query, true).filter((hit) => !existing.has(key(hit)));
+  const additional = scorePass(items, query, true, vocab).filter((hit) => !existing.has(key(hit)));
   if (identifierQuery(query)) return [...primary, ...additional.filter((hit) => hit.evidence?.exact)];
   return [...primary, ...additional];
 }
