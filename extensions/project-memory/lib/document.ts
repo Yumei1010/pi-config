@@ -43,8 +43,6 @@ export const MEMORY_TEMPLATE = `# 项目记忆
 ## 备注 (notes)
 - 其他需要记住的信息`;
 
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 /** 把内容规范化成可比对的条目（去前缀 - *、压缩空白、小写） */
 export function normalizeBullet(line: string): string {
   return line.replace(/^[-*\s]+/, "").replace(/\s+/g, " ").trim().toLowerCase();
@@ -53,55 +51,31 @@ export function normalizeBullet(line: string): string {
 /** 在指定 section 下追加要点；section 不存在则创建；已有的相同条目自动跳过 */
 export function appendToSection(md: string, section: string, content: string): { text: string; added: number; skipped: number } {
   const title = SECTION_TITLES[section] ?? section;
-  // 匹配小节标题行，例如 "## 备注 (notes)" / "## 目标 (goal)" / "## 备注"。
-  // 注意：不能用 \b 收尾——JS 的 \b 基于 ASCII 词字符，中文标题（备注/目标…）
-  // 后面永远不构成边界；一旦匹配失败，每次 append 都会新建一个同名小节
-  // （曾把全局记忆叠成 6 个「## 备注 (notes)」）。改用「行尾 + 可选括号注解」的写法。
-  const heading = `^##\\s*(?:${escapeRegExp(title)}|${escapeRegExp(section)})(?:\\s*\\([^)]*\\))?\\s*$`;
-  const bulletPattern = new RegExp(heading, "m");
-  const bullets = content
-    .split("\n")
-    .map((l) => l.replace(/^[-*\s]+/, "").trim())
-    .filter(Boolean);
-
-  const match = md.match(bulletPattern);
-
-  // 同一章节里已有相同条目就不再添加（模型反复 append 同一件事是常见现象）
+  const sections = parseMemory(md).sections.filter((s) => s.key === section);
   const existing = new Set<string>();
-  if (match && match.index !== undefined) {
-    const rest = md.slice(match.index + match[0].length);
-    const body = rest.split(/^##\s+/m)[0] ?? "";
-    for (const line of body.split("\n")) {
-      if (line.trim().startsWith("-")) existing.add(normalizeBullet(line));
+  for (const current of sections) {
+    for (const line of current.body.split("\n")) {
+      if (/^[-*+]\s+/.test(line)) existing.add(normalizeBullet(line));
     }
   }
-  const unique = bullets.filter((bullet) => !existing.has(normalizeBullet(bullet)));
+  const bullets = content.split(/\r?\n/).map((line) => line.replace(/^\s*[-*+]\s+/, "").trim()).filter(Boolean);
+  const unique = bullets.filter((bullet) => {
+    const key = normalizeBullet(bullet);
+    if (existing.has(key)) return false;
+    existing.add(key);
+    return true;
+  });
   const skipped = bullets.length - unique.length;
-  if (unique.length === 0) return { text: md, added: 0, skipped };
-
-  const inserted = unique.map((b) => `- ${b}`).join("\n");
-  if (match && match.index !== undefined) {
-    const insertAt = match.index + match[0].length;
-    const before = md.slice(0, insertAt);
-    const after = md.slice(insertAt);
-    const padding = after.startsWith("\n") ? "" : "\n";
-    return {
-      text:
-        before +
-        padding +
-        "\n" +
-        inserted +
-        (after.replace(/^\n+/, "") ? "\n\n" + after.replace(/^\n+/, "") : "\n"),
-      added: unique.length,
-      skipped,
-    };
+  if (!unique.length) return { text: md, added: 0, skipped };
+  const eol = md.includes("\r\n") ? "\r\n" : "\n";
+  const inserted = unique.map((line) => "- " + line);
+  const lines = md.split(/\r?\n/);
+  if (sections.length) {
+    lines.splice(sections[0].startLine - 1, 0, ...inserted);
+    return { text: lines.join(eol) + (lines.at(-1) ? eol : ""), added: unique.length, skipped };
   }
-
-  return {
-    text: md.trimEnd() + `\n\n## ${title} (${section})\n` + inserted + "\n",
-    added: unique.length,
-    skipped,
-  };
+  const prefix = md.trimEnd() ? md.trimEnd() + eol + eol : "";
+  return { text: prefix + `## ${title} (${section})` + eol + inserted.join(eol) + eol, added: unique.length, skipped };
 }
 
 // ── 记忆解析与分段注入 ──────────────────────────────────────────

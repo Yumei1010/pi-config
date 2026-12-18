@@ -12,7 +12,7 @@ export interface DocumentChunk {
 /** Keep root bullets, continuations, nested lists and fenced code together.
  * Long memories split only at line boundaries outside fences; a code block is atomic.
  */
-export function extractChunks(md: string): DocumentChunk[] {
+export function extractChunks(md: string, maxChars = 1200): DocumentChunk[] {
   const { preamble, sections } = parseMemory(md);
   const result: DocumentChunk[] = [];
   for (const section of [{ key: "summary", body: preamble, startLine: 1 }, ...sections]) {
@@ -35,7 +35,7 @@ export function extractChunks(md: string): DocumentChunk[] {
         part = []; size = 0;
       };
       for (const item of lines) {
-        if (!code && size > 0 && size + item.text.length > 1200) emit();
+        if (!code && size > 0 && size + item.text.length > maxChars) emit();
         part.push(item); size += item.text.length + 1;
         const marker = /^\s*(`{3,}|~{3,})/.exec(item.text)?.[1];
         if (marker) {

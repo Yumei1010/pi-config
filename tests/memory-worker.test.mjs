@@ -139,7 +139,7 @@ test("a worker response cannot restore a deleted memory", async (t) => {
   await writeText(f.file, "");
   await finish();
   await work;
-  assert.equal((await loadIndex(f.file)).chunks.length, 0);
+  assert.equal(await loadIndex(f.file), null);
   assert.equal((await searchMemories(f.project, "atomic update")).length, 0);
 });
 
@@ -186,6 +186,46 @@ test("the Pi command runs default agent indexing without endpoint or embedding c
   await command.handler("rag", ctx);
   assert.ok(notices.some((text) => text.includes("无需 embedding 服务")));
   assert.ok(notices.some((text) => text.includes("1 个基础条目已由子任务整理")));
+  assert.equal((await loadScopeView(f.project, "project")).index.chunks.length, 2);
+  const tool = loaded.extensions[0].tools.get("project_memory").definition;
+  assert.equal(tool.parameters.properties.page.minimum, 1);
+  assert.equal(tool.parameters.properties.revision.type, "string");
+  const searched = await tool.execute("search-1", { operation: "search", query: "atomic update", page: 1 },
+    undefined, undefined, ctx);
+  assert.equal(searched.details.total, 1);
+  await command.handler("search atomic update", ctx);
+  assert.equal(notices.at(-1), searched.content[0].text);
+  await command.handler("explain atomic update", ctx);
+  assert.match(notices.at(-1), /关键词/);
+  await command.handler("doctor", ctx);
+  assert.match(notices.at(-1), /未发现异常/);
+  await command.handler("stats", ctx);
+  assert.match(notices.at(-1), /手动命中 2\/2/);
+  assert.equal(f.calls.length, 1);
+});
+
+test("a provider ignoring cancellation cannot hold a source's next worker hostage", async (t) => {
+  const f = await setup(t);
+  const controller = new AbortController();
+  const complete = f.ctx.modelRegistry.complete;
+  let release;
+  const started = new Promise((resolve) => {
+    f.ctx.modelRegistry.complete = () => new Promise((done) => { release = done; resolve(); });
+  });
+  const work = maintainIndex(f.ctx, f.project, { scope: "project", signal: controller.signal });
+  await started;
+  controller.abort();
+  let timeout;
+  try {
+    const result = await Promise.race([work, new Promise((resolve) => { timeout = setTimeout(resolve, 1000); })]);
+    assert.match(result?.error ?? "", /已取消/);
+    f.ctx.modelRegistry.complete = complete;
+    const next = await maintainIndex(f.ctx, f.project, { scope: "project" });
+    assert.equal(next.enriched, 1);
+  } finally {
+    clearTimeout(timeout);
+    release({ content: [{ type: "text", text: "invalid late response" }] });
+  }
   assert.equal((await loadScopeView(f.project, "project")).index.chunks.length, 2);
 });
 

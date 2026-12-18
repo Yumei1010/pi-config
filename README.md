@@ -32,7 +32,7 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 | **minimal-statusline** | 极简多彩状态栏（模型/上下文/Token/费用/缓存命中） | [README](extensions/minimal-statusline/README.md) |
 | **commandcode-plan** | Command Code 套餐过滤：模型列表只留当前套餐可用的模型 | [README](extensions/commandcode-plan/README.md) |
 | **provider-switch** | DeepSeek / OpenCode Go / Command Code 模型切换 | [README](extensions/provider-switch/README.md) |
-| **project-memory** | 两级记忆知识库 + 模型协作切片 + SQLite 入库 + BM25（可选向量混合检索） + GitHub 私有仓库云同步 | [README](extensions/project-memory/README.md) |
+| **project-memory** | 项目与全局记忆、按需订阅的共享库、条目与版本管理、可解释检索、可选向量和冲突保护的 Git 同步 | [README](extensions/project-memory/README.md) |
 | **command-chinese** | 指令说明汉化 + /all 指令一览 | [README](extensions/command-chinese/README.md) |
 | **session-auto-name** | 根据首条用户请求生成会话标题，记录命名用量并保留手动命名 | [README](extensions/session-auto-name/README.md) |
 
@@ -119,7 +119,7 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 - **`StringEnum` 的静态类型会退化**（1.5.x 起）：`@earendil-works/pi-ai` 的 `StringEnum()` 现在返回 pi-schema 的 `Schema<T>`，嵌进 TypeBox 的 `Type.Object` 后 `Static` 推断成 `{}`（运行期 schema 仍是 `{type:"string",enum:[…]}`，发给模型的没变）。`project-memory` 因此在读 `params.section` 的地方断言成 `(typeof SECTIONS)[number]`；写新工具时同样要补一句断言。另：pi-ai 不再 re-export TypeBox，扩展里继续 `import { Type } from "typebox"`。
 - **1.5.1 的两处破坏性**：`GrepOperations.readFile` 不再用于上下文行（字段保留但废弃，需要远端搜索就覆盖 grep 的 `execute()`）；OpenAI 兼容模型在「会话用过工具、但当前把工具全关」时不再发送 `"tools": []`（vLLM 0.20+ 会因此 400），需要旧行为的代理在 `models.json` 里设 `compat.requiresToolsWithToolHistory`。同一版本里 `cacheWarming` 默认从 `streaming` 改为 `idle`；Anthropic 直连默认启用 message threads（Command Code 是自定义 baseUrl，不受影响）。
 - **1.6.0 的破坏性只影响扩展组件**：`render()` 现在返回 `readonly string[]`，`Container` 在子节点未变时会**返回同一个缓存数组**——就地修改渲染结果（含 `Container` 子类里的 `super.render()`、嵌入组件的输出）必须先复制。本仓库 5 个扩展都没用组件 API（`minimal-statusline` 里的 `render()` 是自己的内部函数），不受影响。其余变化：`find` 的路径模式改为相对搜索目录（`src/*.ts` 不再匹配 `pkg/src/a.ts`）；Anthropic message threads 扩展到任何 baseUrl 在 api.anthropic.com 的 provider；`openai`/`azure`/`openai-codex` 默认模型换成 `gpt-6.2-sol`（新增 `gpt-6.2-astra`，两者都不支持 thinking `off`）；llama.cpp 扩展默认端口改 9931。
-- **1.7.0–1.9.1 只有一处需要留意**：1.8.0 起 `getShellConfig()` 在 Windows Git Bash 下返回 `commandTransport: "env"`，扩展 spawn 时要把命令放进 `SHELL_COMMAND_ENV_VAR` 指定的环境变量、而不是拼进 `args`（照旧拼会直接报错）。本仓库扩展全部用 `node:child_process` 的 `execFile("git", …)` 直连（`extensions/project-memory/lib/sync.ts`、`extensions/commandcode-plan`），不经过 shell transport，不受影响。同版本还改了 `SessionManager.open(path)` 不带 `sessionDir` 时 `/new`、`/fork`、`/clone` 落到会话 cwd 的默认目录（本仓库未调用），并把 `openrouter-images` 重命名为 `openrouter-chat-images`（本仓库不用 OpenRouter 图片模型）。1.7.0 移除了安装遥测设置（`getEnableInstallTelemetry`/`setEnableInstallTelemetry`/`PI_TELEMETRY`）和 `showCacheMissNotices`（拆成 `notices.*` 四项），本仓库均未引用。1.9.0 起 codemode 描述缩短、新增 `api()` 查询与 `pi.getAllTools()` 的 `outputSchema`，属附加变化。
+- **1.7.0–1.9.1 只有一处需要留意**：1.8.0 起 `getShellConfig()` 在 Windows Git Bash 下返回 `commandTransport: "env"`，扩展 spawn 时要把命令放进 `SHELL_COMMAND_ENV_VAR` 指定的环境变量、而不是拼进 `args`（照旧拼会直接报错）。本仓库扩展全部用 `node:child_process` 的 `execFile("git", …)` 直连（`extensions/project-memory/lib/cloud-git.ts`、`extensions/commandcode-plan`），不经过 shell transport，不受影响。同版本还改了 `SessionManager.open(path)` 不带 `sessionDir` 时 `/new`、`/fork`、`/clone` 落到会话 cwd 的默认目录（本仓库未调用），并把 `openrouter-images` 重命名为 `openrouter-chat-images`（本仓库不用 OpenRouter 图片模型）。1.7.0 移除了安装遥测设置（`getEnableInstallTelemetry`/`setEnableInstallTelemetry`/`PI_TELEMETRY`）和 `showCacheMissNotices`（拆成 `notices.*` 四项），本仓库均未引用。1.9.0 起 codemode 描述缩短、新增 `api()` 查询与 `pi.getAllTools()` 的 `outputSchema`，属附加变化。
 - **1.10.0**：`codemode` 的 `reachesTools` 不再返回任何工具（扩展若在 `tool_call` handler 里晚注册工具，需改用 `pi.registerPendingNamespace()` 声明）；codemode 脚本不再开机就等 MCP 服务器（改为 pending namespace，只等真正命名到的服务器）；regular 模式长 transcript 渲染提速。本仓库未用 `reachesTools`、没注册延迟工具，无影响；typebox 仍为 1.3.27。
 
 ### 刻意锁定不升级的依赖
@@ -175,7 +175,7 @@ Command Code 由 **pi-commandcode-provider** 注册为 `commandcode`。用 `/log
 | `/commandcode-zdr [on\|off]` | 零数据保留开关（0.8.7 起；写 agent 目录 settings.json，`CMD_ZDR` 环境变量优先） |
 | `/commandcode-plan [refresh\|list]` | 查看/重新探测套餐可用模型（决定模型列表显示哪些） |
 | `/commandcode-refresh` | 刷新 Command Code 模型目录 |
-| `/memory [global\|search <关键词>\|index\|<章节>\|save\|compact\|clear\|cloud …]` | 记忆概览/检索/语义索引/单节展开/保存/压缩 + 云同步 |
+| `/memory` | [记忆管理](extensions/project-memory/README.md) · `search` 和 `explain` 检索 · `entries` 和 `history` 管理版本 · `library` 共享库 · `doctor` 和 `stats` 诊断 · `cloud` 云同步 |
 | `/all` | 全部指令 + 中文说明一览 |
 
 > 项目级技能用 `/skill:gframework-conventions` 调用（仅在上方那两个 GFramework 仓库内可用）。

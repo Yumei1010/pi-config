@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { hashText } from "./document.ts";
 import type { MemoryIndex } from "./indexing.ts";
@@ -64,21 +64,25 @@ export function syncSource(index: MemoryIndex): void {
 }
 
 export function readVectors(index: MemoryIndex, modelKey: string): Map<string, number[]> {
-  return withDatabase(index.sourcePath, (db) => {
+  if (!index.chunks.length || !existsSync(databasePath(index.sourcePath))) return new Map();
+  const db = new DatabaseSync(databasePath(index.sourcePath), { readOnly: true });
+  try {
     const result = new Map<string, number[]>();
+    const live = new Set(index.chunks.map((chunk) => chunk.id));
     for (const row of db.prepare("SELECT chunk_id,dimensions,vector FROM embeddings WHERE source_id=? AND model_key=?")
       .all(sourceId(index.sourcePath), modelKey)) {
-      if (!(row.vector instanceof Uint8Array) || row.vector.byteLength !== Number(row.dimensions) * 4) continue;
+      if (!live.has(String(row.chunk_id)) || !(row.vector instanceof Uint8Array) || row.vector.byteLength !== Number(row.dimensions) * 4) continue;
       const bytes = Buffer.from(row.vector);
       const vector = Array.from({ length: Number(row.dimensions) }, (_, i) => bytes.readFloatLE(i * 4));
       if (vector.every(Number.isFinite)) result.set(String(row.chunk_id), vector);
     }
     return result;
-  });
+  } finally { db.close(); }
 }
 
 /** Only update existing chunks: an asynchronous response cannot resurrect deleted memory. */
 export function saveVectors(index: MemoryIndex, modelKey: string, vectors: Array<{ id: string; vector: number[] }>): void {
+  if (!vectors.length || !existsSync(databasePath(index.sourcePath))) return;
   withDatabase(index.sourcePath, (db) => {
     const statement = db.prepare(`INSERT INTO embeddings(source_id,chunk_id,model_key,dimensions,vector)
       SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM chunks WHERE source_id=? AND id=?)

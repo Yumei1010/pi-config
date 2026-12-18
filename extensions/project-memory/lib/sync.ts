@@ -1,245 +1,190 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { execFile } from "node:child_process";
-import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
-import { readText, writeText, globalMemoryPath, projectMemoryPath } from "./files.ts";
-const CLOUD_CONFIG_FILE = "memory-cloud.json";
-const CLOUD_DIR = "memory-cloud";
-interface CloudConfig { repoUrl: string; autoSync: boolean; }
-function cloudConfigPath(): string {
-  return join(getAgentDir(), CLOUD_CONFIG_FILE);
-}
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { atomicWrite, globalMemoryPath, projectMemoryPath } from "./files.ts";
+import { decodeEntries, encodeEntries, matchingEntries } from "./entries.ts";
+import { readSnapshot, revisionOf, snapshotDiff, updateMemory, withWriter } from "./repository.ts";
+import { baseKey, classify, loadBases, portableRevision, saveBases, stateLabel } from "./cloud-state.ts";
+import { checkOrigin, cloudBranch, cloudEnsureRepo, cloudRepoDir, projectSlug, publish, readTree, type CloudConfig } from "./cloud-git.ts";
 
-function cloudRepoDir(): string {
-  return join(getAgentDir(), CLOUD_DIR);
-}
+const cloudConfigPath = () => join(getAgentDir(), "memory-cloud.json");
+const redact = (s: string) => s.replace(/(https?:\/\/)[^/\s]+@/gi, "$1***@");
 
 export async function loadCloudConfig(): Promise<CloudConfig | null> {
   try {
     const raw = await readFile(cloudConfigPath(), "utf-8");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed.repoUrl === "string" && parsed.repoUrl) {
-      return { repoUrl: parsed.repoUrl, autoSync: !!parsed.autoSync };
+      return { repoUrl: parsed.repoUrl, autoSync: parsed.autoSync === true };
     }
   } catch { /* ignore */ }
   return null;
 }
 
 export async function saveCloudConfig(config: CloudConfig): Promise<void> {
-  await writeText(cloudConfigPath(), JSON.stringify(config, null, 2));
-}
-
-/** 执行 git 命令，返回退出码与输出 */
-async function git(args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    execFile(
-      "git",
-      args,
-      { cwd, maxBuffer: 10 * 1024 * 1024, timeout: 120_000 },
-      (err, stdout, stderr) => {
-        const rawCode = (err as { code?: unknown } | null)?.code;
-        // rev-parse 和 diff 用状态码 1 表示正常查询结果，启动失败、超时须另行区分。
-        resolve({ code: err ? (typeof rawCode === "number" ? rawCode : 128) : 0, stdout: stdout || "", stderr: stderr || "" });
-      },
-    );
-  });
-}
-
-/** 项目标识：目录名（云端 projects/ 下的子目录名） */
-function projectSlug(cwd: string): string {
-  return basename(cwd) || "root";
+  await atomicWrite(cloudConfigPath(), JSON.stringify(config, null, 2));
 }
 
 function memoryFiles(cwd: string) {
+  const project = `projects/${projectSlug(cwd)}/memory`;
   return [
-    { source: globalMemoryPath(), path: "global.md" },
-    { source: projectMemoryPath(cwd), path: `projects/${projectSlug(cwd)}/memory.md` },
-  ];
+    { scope: "global", source: globalMemoryPath(), path: "global.md", metadata: "global.entries.json" },
+    { scope: "project", source: projectMemoryPath(cwd), path: project + ".md", metadata: project + ".entries.json" },
+  ] as const;
 }
 
-/** 逐级检查导出路径。lstat 不跟随符号链接或 Windows 目录联接。 */
-async function validExportPath(repo: string, path: string): Promise<boolean> {
-  const parts = path.split("/");
-  if (parts.includes("..") || parts.includes(".")) return false;
-  let current = repo;
-  for (const [i, part] of parts.entries()) {
-    current = join(current, part);
-    try {
-      const stat = await lstat(current);
-      if (stat.isSymbolicLink()) return false;
-      if (i === parts.length - 1) return stat.isFile() && stat.nlink === 1;
-      if (!stat.isDirectory()) return false;
-    } catch (error) {
-      // 首个缺失的组件及其下级将在导出时创建。
-      return (error as NodeJS.ErrnoException).code === "ENOENT";
-    }
+/** Cheap local check before starting any git process on agent_settled. */
+export async function needsAutoPush(cwd: string) {
+  const config = await loadCloudConfig();
+  if (!config?.autoSync) return false;
+  const bases = await loadBases();
+  const head = await readFile(join(cloudRepoDir(), ".git", "HEAD"), "utf8").catch(() => "");
+  const ref = /^ref: (refs\/heads\/[^\r\n]+)/.exec(head)?.[1];
+  for (const { source, path } of memoryFiles(cwd)) {
+    const local = await readSnapshot(source);
+    if (local.text.trim() && (!ref || portableRevision(local) !== bases[baseKey(config.repoUrl, ref, source, path)])) return true;
   }
   return false;
 }
 
-// 仅接受一个目标。git push 会写入所有 pushurl，不能只检查 fetch 的第一个 URL。
-async function checkOrigin(config: CloudConfig) {
-  const repo = cloudRepoDir();
-  const urls = await Promise.all([
-    git(["remote", "get-url", "--all", "origin"], repo),
-    git(["remote", "get-url", "--push", "--all", "origin"], repo),
-  ]);
-  if (urls.some(({ code, stdout }) => code !== 0 || stdout.trim() !== config.repoUrl)) {
-    return `记忆工作区 ${repo} 的 origin 拉取或推送地址与配置不一致。请先备份并移走旧工作区后重试。`;
-  }
+type Result = { ok: boolean; message: string };
+type Confirm = (preview: string) => Promise<boolean>;
+
+async function inspect(cwd: string) {
+  const config = await loadCloudConfig();
+  if (!config) throw new Error("未配置云端仓库。先运行 /memory cloud set <仓库URL>");
+  const base = await cloudEnsureRepo(config);
+  if (!base.ok) throw new Error(base.message);
+  const files = memoryFiles(cwd);
+  const bases = await loadBases();
+  const blobs = await readTree(base.remote, files.flatMap((f) => [f.path, f.metadata]));
+  const items = await Promise.all(files.map(async (file) => {
+    const key = baseKey(config.repoUrl, base.ref, file.source, file.path);
+    const text = blobs.get(file.path) ?? "";
+    const entries = decodeEntries(blobs.get(file.metadata) ?? "");
+    const remote = { text, entries: matchingEntries(text, entries) };
+    const local = await readSnapshot(file.source);
+    const state = classify(local, remote, bases[key]);
+    return { ...file, local, remote, key, state, hasMetadata: blobs.has(file.metadata) };
+  }));
+  return { config, base, bases, items };
 }
 
-type CloudFailure = { ok: false; message: string };
-type CloudBase = { ok: true; ref: string; remote: string; pending: boolean };
-type CloudBranch = { ok: true; ref: string; remote: string; local: string };
+type Plan = Awaited<ReturnType<typeof inspect>>;
+type Item = Plan["items"][number];
+const conflict = (i: Item) => i.state === "conflict" || i.state === "unknown" || i.state === "removed";
+const describe = (i: Item) => `${i.scope} · ${stateLabel[i.state]}\n${snapshotDiff(i.local, i.remote, 1300)}`;
 
-/** 状态查询与同步均以当前分支在 origin 上的同名引用为准。 */
-async function cloudBranch(config: CloudConfig): Promise<CloudFailure | CloudBranch> {
-  const dir = cloudRepoDir();
-  const mismatch = await checkOrigin(config);
-  if (mismatch) return { ok: false, message: mismatch };
-  const [branch, head, heads] = await Promise.all([
-    git(["symbolic-ref", "--quiet", "HEAD"], dir),
-    git(["rev-parse", "--quiet", "--verify", "HEAD"], dir),
-    git(["ls-remote", "--heads", "origin"], dir),
-  ]);
-  const ref = branch.stdout.trim();
-  if (branch.code || !ref.startsWith("refs/heads/") || head.code > 1) {
-    return { ok: false, message: "无法确定记忆工作区的当前分支。" };
-  }
-  if (heads.code) return { ok: false, message: `无法查询远端分支：${heads.stderr.trim()}` };
-  const remote = heads.stdout.split(/\r?\n/).find((line) => line.endsWith(`\t${ref}`))?.split("\t")[0] ?? "";
-  if (!remote && heads.stdout.trim()) return { ok: false, message: `云端没有与本地对应的分支 ${ref}。` };
-  return { ok: true, ref, remote, local: head.stdout.trim() };
-}
-
-/** 以远端分支为基线。空仓库允许首次推送，分叉或访问失败时不覆盖工作区。 */
-async function cloudEnsureRepo(config: CloudConfig): Promise<CloudFailure | CloudBase> {
-  const dir = cloudRepoDir();
+async function run(cwd: string, fn: (plan: Plan) => Promise<Result>): Promise<Result> {
   try {
-    await readFile(join(dir, ".git", "HEAD"));
-  } catch {
-    const clone = await git(["clone", "--", config.repoUrl, CLOUD_DIR], getAgentDir());
-    if (clone.code !== 0) {
-      return { ok: false, message: `clone 失败：${clone.stderr.trim() || clone.stdout.trim()}` };
-    }
+    const result = await withWriter(cloudRepoDir(), async () => fn(await inspect(cwd)));
+    return { ...result, message: redact(result.message) };
+  } catch (error) {
+    return { ok: false, message: redact(error instanceof Error ? error.message : "同步失败") };
   }
-  const branch = await cloudBranch(config);
-  if (!branch.ok) return branch;
-  const { ref, remote } = branch;
-  if (!remote || remote === branch.local) {
-    return { ok: true, ref, remote, pending: branch.local !== remote };
-  }
-  const pull = await git(["pull", "--ff-only", "origin", ref], dir);
-  if (pull.code) return { ok: false, message: `git pull 失败：${pull.stderr.trim() || pull.stdout.trim()}` };
-  const revs = await git(["rev-parse", "HEAD", "FETCH_HEAD"], dir);
-  const [local, fetched] = revs.stdout.trim().split(/\r?\n/);
-  if (revs.code || !local || !fetched) return { ok: false, message: "无法核对本地与云端版本。" };
-  return { ok: true, ref, remote: fetched, pending: local !== fetched };
 }
 
-/** push：本地记忆 → 云端仓库（本机为准，先 pull 基线再覆盖） */
-export async function cloudPush(cwd: string): Promise<{ ok: boolean; message: string }> {
-  const config = await loadCloudConfig();
-  if (!config) return { ok: false, message: "未配置云端仓库。先运行 /memory cloud set <仓库URL>" };
-
-  const ensure = await cloudEnsureRepo(config);
-  if (!ensure.ok) return ensure;
-  const repo = cloudRepoDir();
-
-  const files = memoryFiles(cwd);
-  if (ensure.pending) {
-    // 推送失败后工作区可能已干净。仅重试当前同步范围内的提交。
-    const range = ensure.remote ? `${ensure.remote}..HEAD` : "HEAD";
-    const unrelated = await git(["log", "-1", "-m", "--full-history", "--format=%H", range, "--",
-      ...files.map(({ path }) => `:(exclude,literal)${path}`)], repo);
-    if (unrelated.code || unrelated.stdout.trim()) {
-      return { ok: false, message: `存在当前记忆范围外的未推送提交，请先检查 ${repo}。` };
+async function transfer(cwd: string, plan: Plan, direction: "push" | "pull", choice?: Item): Promise<Result> {
+  const { base, items, bases } = plan;
+  const pulling = direction === "pull";
+  if (pulling && base.pending) throw new Error("记忆工作区有未推送提交，请先检查或重试推送。");
+  const pending = choice ? [choice] : items.filter(conflict);
+  if (!choice && pending.length) {
+    throw new Error(`同步冲突，已保留两端版本（${pending.map((i) => i.scope).join("、")}）。请先查看 /memory cloud conflicts，再用 /memory cloud resolve <project|global> <local|remote> 选择版本。`);
+  }
+  const selected = choice ? [choice] : items.filter((i) => i.state === (pulling ? "remote" : "local"));
+  const kept = choice ? [] : items.filter((i) => i.state === (pulling ? "local" : "remote"));
+  for (const item of selected) {
+    if (!(pulling ? item.remote : item.local).text.trim()) throw new Error("所选版本为空，不能覆盖另一端。");
+    if (revisionOf(await readSnapshot(item.source)) !== revisionOf(item.local)) {
+      throw new Error("本地记忆已变化，请重新检查差异。");
     }
   }
-  const uploads = [];
-  for (const { source, path } of files) {
-    const content = await readText(source);
-    if (!content.trim()) continue; // 空记忆不上传
-    if (!await validExportPath(repo, path)) {
-      return { ok: false, message: `同步目标 ${path} 含链接、类型不匹配或不可访问，已停止导出。` };
+  let message: string;
+  if (pulling) {
+    for (const item of selected) {
+      await updateMemory(item.source, "云端拉取", () => item.remote, revisionOf(item.local));
+      bases[item.key] = portableRevision(item.remote);
     }
-    uploads.push({ path, content });
+    message = selected.length ? `已从云端恢复记忆（${selected.length} 份）` : "云端没有可恢复的更新。";
+  } else {
+    const uploads = new Map<string, string>();
+    for (const item of selected) {
+      uploads.set(item.path, item.local.text);
+      if (item.hasMetadata || item.local.entries.length) uploads.set(item.metadata, encodeEntries(item.local.entries));
+    }
+    const result = await publish(cwd, base, uploads, async () => {
+      const config = await loadCloudConfig();
+      if (config?.repoUrl !== plan.config.repoUrl || await checkOrigin(config)) throw new Error("云端地址已变化，已停止推送。");
+      for (const item of selected) {
+        if (revisionOf(await readSnapshot(item.source)) !== revisionOf(item.local)) throw new Error("推送前本地记忆已变化，已停止推送。");
+      }
+    });
+    if (!result.ok) return result;
+    message = result.message;
+    for (const item of selected) bases[item.key] = portableRevision(item.local);
   }
-  for (const { path, content } of uploads) {
-    const dst = join(repo, path);
-    await mkdir(dirname(dst), { recursive: true });
-    // Export plain source only: writeText(memory.md) also creates a local SQLite cache.
-    await writeFile(dst, content, "utf-8");
+  for (const item of items) {
+    if (item.state === "equal" && item.local.text.trim()) bases[item.key] = portableRevision(item.local);
   }
-
-  let changed = false;
-  const paths = uploads.map(({ path }) => path);
-  if (paths.length) {
-    const add = await git(["--literal-pathspecs", "add", "--", ...paths], repo);
-    if (add.code) return { ok: false, message: `git add 失败：${add.stderr.trim()}` };
-    const diff = await git(["--literal-pathspecs", "diff", "--cached", "--quiet", "--", ...paths], repo);
-    if (diff.code > 1) return { ok: false, message: `git diff 失败：${diff.stderr.trim()}` };
-    changed = diff.code === 1;
+  await saveBases(bases);
+  if (kept.length) {
+    message += `\n已跳过 ${kept.map((i) => i.scope).join("、")}（${stateLabel[kept[0].state]}），可执行 /memory cloud ${pulling ? "push" : "pull"}。`;
   }
-  if (changed) {
-    const name = (await git(["config", "user.name"], repo)).stdout.trim() || "pi-memory-sync";
-    const email = (await git(["config", "user.email"], repo)).stdout.trim() || "pi-memory-sync@local";
-    const commit = await git(
-      ["--literal-pathspecs", "-c", `user.name=${name}`, "-c", `user.email=${email}`,
-        "commit", "--only", "-m", `sync memory: ${projectSlug(cwd)}`, "--", ...paths],
-      repo,
-    );
-    if (commit.code) return { ok: false, message: `git commit 失败：${commit.stderr.trim() || commit.stdout.trim()}` };
-  }
-  if (!changed && !ensure.pending) return { ok: true, message: "云端已是最新，无需推送。" };
-  const push = await git(["push", "--no-follow-tags", "origin", `HEAD:${ensure.ref}`], repo);
-  if (push.code !== 0) {
-    return { ok: false, message: `git push 失败：${push.stderr.trim() || push.stdout.trim()}\n（检查网络/凭据/代理，或手动在 ${repo} 推送）` };
-  }
-  return { ok: true, message: `已推送记忆到云端（${projectSlug(cwd)}）` };
+  return { ok: true, message };
 }
 
-/** pull：云端 → 本地记忆（云端为准，覆盖本地） */
-export async function cloudPull(cwd: string): Promise<{ ok: boolean; message: string }> {
-  const config = await loadCloudConfig();
-  if (!config) return { ok: false, message: "未配置云端仓库。先运行 /memory cloud set <仓库URL>" };
+export function cloudPush(cwd: string) {
+  return run(cwd, (plan) => transfer(cwd, plan, "push"));
+}
 
-  const ensure = await cloudEnsureRepo(config);
-  if (!ensure.ok) return ensure;
-  const repo = cloudRepoDir();
+export function cloudPull(cwd: string) {
+  return run(cwd, (plan) => transfer(cwd, plan, "pull"));
+}
 
-  if (ensure.pending) return { ok: false, message: "记忆工作区有未推送提交，请先检查或重试推送。" };
-  const files = memoryFiles(cwd);
-  // 按远端提交读取，避免把工作区残留文件（包括被 .gitignore 隐藏的文件）当成云端记忆。
-  if (!ensure.remote) return { ok: true, message: "云端没有可恢复的记忆" };
-  const tree = await git(["--literal-pathspecs", "ls-tree", "-rz", ensure.remote, "--", ...files.map(({ path }) => path)], repo);
-  if (tree.code) return { ok: false, message: `读取云端目录失败：${tree.stderr.trim()}` };
-  const restores = [];
-  for (const entry of tree.stdout.split("\0")) {
-    const match = /^100\d{3} blob ([0-9a-f]+)\t([\s\S]+)$/.exec(entry);
-    if (!match) continue;
-    const file = files.find(({ path }) => path === match[2]);
-    if (!file) continue;
-    const content = await git(["cat-file", "blob", match[1]], repo);
-    if (content.code) return { ok: false, message: `读取云端记忆失败：${content.stderr.trim()}` };
-    if (content.stdout.trim()) restores.push({ source: file.source, content: content.stdout });
+export function cloudDiff(cwd: string, conflictsOnly = false) {
+  return run(cwd, async ({ items }) => {
+    const rows = items.filter((i) => conflictsOnly ? conflict(i) : i.state !== "equal");
+    return { ok: true, message: rows.length ? ["− 本地 / + 云端", ...rows.map(describe)].join("\n") :
+      conflictsOnly ? "没有同步冲突。" : "本地与云端一致。" };
+  });
+}
+
+export async function cloudResolve(cwd: string, scope: string, choice: string, confirm: Confirm): Promise<Result> {
+  if (!["project", "global"].includes(scope) || !["local", "remote"].includes(choice)) {
+    return { ok: false, message: "用法 /memory cloud resolve <project|global> <local|remote>" };
   }
-  for (const { source, content } of restores) await writeText(source, content);
-  return { ok: true, message: restores.length ? `已从云端恢复记忆（${restores.length} 份）` : "云端没有可恢复的记忆" };
+  let expected = "";
+  let preview = "";
+  const signature = (i: Item) => [i.key, i.state, revisionOf(i.local), revisionOf(i.remote)].join(":");
+  const check = await run(cwd, async ({ items }) => {
+    const item = items.find((i) => i.scope === scope)!;
+    if (!conflict(item)) throw new Error("该范围没有冲突，请使用 push 或 pull。");
+    expected = signature(item);
+    preview = `采用${choice === "local" ? "本地版本更新云端" : "云端版本更新本地"}？\n− 本地 / + 云端\n${describe(item)}`;
+    return { ok: true, message: "" };
+  });
+  if (!check.ok) return check;
+  // Never hold the repository lock while the user reviews the preview.
+  if (!await confirm(preview)) return { ok: false, message: "已取消，未修改记忆。" };
+  return run(cwd, (plan) => {
+    const item = plan.items.find((i) => i.scope === scope)!;
+    if (expected !== signature(item)) throw new Error("确认期间版本已变化，请重新查看冲突。");
+    return transfer(cwd, plan, choice === "local" ? "push" : "pull", item);
+  });
 }
 
 export async function cloudStatus(cwd: string): Promise<string> {
   const config = await loadCloudConfig();
   if (!config) return "未配置云端记忆仓库。运行 /memory cloud set <私有仓库URL> 开启。";
   const repo = cloudRepoDir();
-  const summary = `云端仓库：${config.repoUrl}\n本地工作区：${repo}\n自动推送：${config.autoSync ? "开" : "关"}`;
+  const summary = `云端仓库：${redact(config.repoUrl)}\n本地工作区：${repo}\n自动推送：${config.autoSync ? "开" : "关"}`;
   try {
     await readFile(join(repo, ".git", "HEAD"));
   } catch {
     return `${summary}\n尚未克隆或无法读取工作区。`;
   }
   const branch = await cloudBranch(config);
-  if (!branch.ok) return branch.message;
+  if (!branch.ok) return redact(branch.message);
   return `${summary}\n同步分支：${branch.ref.slice("refs/heads/".length)}\n本地提交：${branch.local.slice(0, 7) || "无"} / 远端提交：${branch.remote.slice(0, 7) || "无"}`;
 }

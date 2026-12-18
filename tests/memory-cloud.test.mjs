@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, link } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cloudPull, cloudPush, cloudStatus, saveCloudConfig } from "../extensions/project-memory/lib/sync.ts";
+import { cloudPull, cloudPush, cloudResolve, cloudStatus, saveCloudConfig } from "../extensions/project-memory/lib/sync.ts";
 
 async function setup(t, { empty = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "pi-cloud-export-"));
@@ -117,6 +117,23 @@ test("cloud push and pull catch unrelated files even when added and removed on a
   assert.equal(git(["status", "--porcelain"], repo), "");
 });
 
+test("a new version cannot silently publish superseded content left behind by a rejected push", async (t) => {
+  const { repo, remote, project, git } = await setup(t, { empty: true });
+  git(["config", "receive.hideRefs", "refs/heads/"], remote);
+  assert.equal((await cloudPush(project)).ok, false);
+  const pending = git(["rev-parse", "HEAD"], repo);
+  git(["config", "--unset", "receive.hideRefs"], remote);
+  await writeFile(join(project, ".pi/memory.md"), "");
+  assert.equal((await cloudPush(project)).ok, false);
+  await writeFile(join(project, ".pi/memory.md"), "replacement for a cleared secret");
+  const retry = await cloudPush(project);
+  assert.equal(retry.ok, false);
+  assert.match(retry.message, /未推送/);
+  assert.equal(git(["ls-remote", "--heads", remote]), "");
+  assert.equal(git(["rev-parse", "HEAD"], repo), pending);
+  assert.equal(git(["status", "--porcelain"], repo), "");
+});
+
 test("cloud pull uses only committed remote Markdown, ignoring stale files in the checkout", async (t) => {
   const { dir, agent, repo, remote, project, git, local } = await setup(t);
   const peer = join(dir, "peer");
@@ -128,6 +145,10 @@ test("cloud pull uses only committed remote Markdown, ignoring stale files in th
   await mkdir(join(repo, "projects/sample"), { recursive: true });
   await writeFile(join(repo, "projects/sample/memory.md"), "stale");
   await writeFile(join(repo, ".git/info/exclude"), "projects/\n");
+  // A first import with two different nonempty versions now requires an explicit choice.
+  assert.match((await cloudPull(project)).message, /冲突/);
+  const choice = await cloudResolve(project, "global", "remote", async () => true);
+  assert.ok(choice.ok, choice.message);
   const result = await cloudPull(project);
   assert.equal(result.ok, true, result.message);
   assert.match(await readFile(join(agent, "memory.md"), "utf8"), /远端/);

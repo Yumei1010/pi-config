@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -187,6 +187,7 @@ test("deleting memory during an embedding request cannot resurrect its vectors",
   const empty = buildIndex("project", f.file, "", null);
   assert.equal(readVectors(empty, modelKey(await loadRagConfig())).size, 0);
   assert.equal((await searchMemories(f.project, "幂等处理")).length, 0);
+  await assert.rejects(access(databasePath(f.file)), { code: "ENOENT" });
 });
 
 test("external edits are visible immediately and a corrupt SQLite cache does not block BM25", async (t) => {
@@ -257,6 +258,23 @@ test("a clear during query embedding removes both dense and lexical candidates",
   await writeText(f.file, "");
   finish(Response.json({ data: [{ index: 0, embedding: [1, 0, 0] }] }));
   assert.deepEqual(await search, []);
+});
+
+test("embedding failure after a rewrite falls back to the new source, never to stale text", async (t) => {
+  const f = await setup(t);
+  await writeText(f.file, "## 备注 (notes)\n- 幂等处理 old");
+  mockEmbedding(t);
+  await indexVectors(f.project);
+  t.mock.restoreAll();
+  let fail;
+  const started = new Promise((resolve) => {
+    t.mock.method(globalThis, "fetch", () => new Promise((_, reject) => { fail = reject; resolve(); }));
+  });
+  const search = searchMemories(f.project, "幂等处理");
+  await started;
+  await writeText(f.file, "## 备注 (notes)\n- 幂等处理 latest");
+  fail(new Error("offline"));
+  assert.deepEqual((await search).map((h) => h.text), ["幂等处理 latest"]);
 });
 
 test("Pi's actual extension loader registers the modular plugin and rebuilds a corrupt cache", async (t) => {

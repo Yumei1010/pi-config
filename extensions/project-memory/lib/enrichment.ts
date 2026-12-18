@@ -1,5 +1,5 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { withWriter } from "./repository.ts";
 import { readText, globalMemoryPath, projectMemoryPath } from "./files.ts";
 import { loadScopeView, loadIndex, buildIndex, saveIndex } from "./indexing.ts";
 import type { IndexedChunk } from "./indexing.ts";
@@ -11,10 +11,29 @@ const INPUT_LIMIT = 12_000;
 const BATCH_CHAR_BUDGET = 24_000;
 const TIMEOUT_MS = 90_000;
 interface Result { enriched: number; pending: number; error?: string; }
-interface Options { scope?: "global" | "project"; maxBatches?: number; force?: boolean; signal?: AbortSignal; }
+export interface MaintenanceOptions {
+  scope?: "global" | "project";
+  maxBatches?: number;
+  force?: boolean;
+  signal?: AbortSignal;
+  onUsage?: ExtensionAPI["appendUsage"];
+}
 const workers = new Map<string, Promise<Result>>();
 
-function parseResponse(raw: string): Map<string, { kw: string[]; summary: string; slices?: unknown }> {
+/** Some model providers ignore cancellation. Release this session's worker slot
+ * promptly and never apply a late response to the next session. */
+async function cancelable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let cancel!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason);
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+  });
+  try { return await Promise.race([work, stopped]); }
+  finally { signal.removeEventListener("abort", cancel); }
+}
+
+export function parseResponse(raw: string): Map<string, { kw: string[]; summary: string; slices?: unknown }> {
   const output = new Map<string, { kw: string[]; summary: string; slices?: unknown }>();
   let data: unknown[];
   try {
@@ -64,7 +83,7 @@ const WORKER_PROMPT = [
 ].join("\n");
 
 /** Lightweight subtask: separate model context, no main conversation or tools. */
-async function runWorker(ctx: ExtensionContext, cwd: string, scope: "project" | "global", options: Options): Promise<Result> {
+async function runWorker(ctx: ExtensionContext, cwd: string, scope: "project" | "global", options: MaintenanceOptions): Promise<Result> {
   const model = ctx.model;
   if (!model) return { enriched: 0, pending: 0, error: "当前会话没有可用模型，基础切片仍可检索" };
   const view = await loadScopeView(cwd, scope);
@@ -93,11 +112,20 @@ async function runWorker(ctx: ExtensionContext, cwd: string, scope: "project" | 
     }).join("\n");
     let updates;
     try {
-      const message = await ctx.modelRegistry.complete(model, {
+      const timeout = AbortSignal.timeout(TIMEOUT_MS);
+      const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+      const message = await cancelable(ctx.modelRegistry.complete(model, {
         systemPrompt: WORKER_PROMPT,
         messages: [{ role: "user", content: payload, timestamp: Date.now() }],
-      }, { signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS), maxTokens: 8192 });
+      }, { signal, maxTokens: 8192 }), signal);
       options.signal?.throwIfAborted();
+      // Charge the actual call exactly once, even for a length retry or a malformed response.
+      if (message.usage) options.onUsage?.({
+        kind: "project-memory", provider: message.provider ?? model.provider, model: message.responseModel ?? message.model ?? model.id,
+        usage: message.usage, note: scope,
+      });
+      signal.throwIfAborted();
+      if (message.stopReason === "aborted" || message.stopReason === "error") throw new Error("记忆整理失败");
       if (message.stopReason === "length") {
         if (todo.length === 1) return { enriched, pending: pendingCount(), error: "单条记忆整理输出仍超限，保留基础切片检索" };
         batchSize = Math.max(1, Math.floor(todo.length / 2));
@@ -111,8 +139,14 @@ async function runWorker(ctx: ExtensionContext, cwd: string, scope: "project" | 
     for (const chunk of todo) attempts.set(chunk.id, (attempts.get(chunk.id) ?? 0) + 1);
     let applied = 0;
     const appliedIds = new Set<string>();
-    await withFileMutationQueue(view.file, async () => {
+    await withWriter(view.file, async () => {
+      options.signal?.throwIfAborted();
       const md = await readText(view.file);
+      if (!md.trim()) {
+        view.md = md;
+        view.index = buildIndex(scope, view.file, md, null);
+        return;
+      }
       const previous = await loadIndex(view.file) ?? view.index;
       const plans: Record<string, SemanticSlice[]> = { ...previous.slicePlans };
       for (const base of buildIndex(scope, view.file, md, null).chunks) {
@@ -141,10 +175,11 @@ async function runWorker(ctx: ExtensionContext, cwd: string, scope: "project" | 
 }
 
 /** One worker per source; manual indexing joins background work instead of duplicating requests. */
-export async function enrichPending(ctx: ExtensionContext, cwd: string, options: Options = {}): Promise<Result> {
+export async function enrichPending(ctx: ExtensionContext, cwd: string, options: MaintenanceOptions = {}): Promise<Result> {
   let enriched = 0;
   let pending = 0;
   for (const scope of options.scope ? [options.scope] : ["project", "global"] as const) {
+    options.signal?.throwIfAborted();
     const file = scope === "global" ? globalMemoryPath() : projectMemoryPath(cwd);
     const existing = workers.get(file);
     let result: Result;

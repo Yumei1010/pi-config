@@ -1,17 +1,26 @@
-/** Project Memory v4: Markdown source + SQLite chunks + optional hybrid retrieval. */
+/** Pi event, tool and command adapters for versioned Markdown memory. */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CONFIG_DIR_NAME, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
+import { clearScope, recordCommand, RECORD_COMMANDS } from "./lib/record-commands.ts";
+import { readSnapshot, revisionOf, updateMemory, withWriter } from "./lib/repository.ts";
+import { listEntries, modelEdit, stateName } from "./lib/entries.ts";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { SECTIONS, SECTION_TITLES, MEMORY_TEMPLATE, appendToSection, parseMemory, sectionLines, formatSize, hashText } from "./lib/document.ts";
-import { readText, writeText, readChanges, writeChanges, globalMemoryPath, projectMemoryPath } from "./lib/files.ts";
+import { SECTIONS, SECTION_TITLES, MEMORY_TEMPLATE, appendToSection, parseMemory, sectionLines, formatSize } from "./lib/document.ts";
+import { readText, readChanges, writeChanges, globalMemoryPath, projectMemoryPath } from "./lib/files.ts";
 import { buildIndex, loadIndex, loadScopeView } from "./lib/indexing.ts";
-import { retrieveMemories, readSection, searchMemories } from "./lib/retrieval.ts";
+import { retrieveMemories, readSection, searchPage, explain } from "./lib/retrieval.ts";
 import { maintainIndex } from "./lib/maintenance.ts";
 import { loadRagConfig, ragConfigPath, modelKey } from "./lib/embedding.ts";
 import { readVectors, databasePath, discardDatabase } from "./lib/store.ts";
-import { cloudPush, cloudPull, cloudStatus, loadCloudConfig, saveCloudConfig } from "./lib/sync.ts";
+import { cloudPush, needsAutoPush } from "./lib/sync.ts";
+import { CLOUD_COMMANDS, cloudCommand } from "./lib/cloud-commands.ts";
+import { LIBRARY_COMMANDS, libraryCommand } from "./lib/libraries.ts";
+import { doctor } from "./lib/doctor.ts";
+import { SessionStats } from "./lib/stats.ts";
+import { MemoryContext } from "./lib/context.ts";
+import type { MaintenanceOptions } from "./lib/enrichment.ts";
 export { appendToSection, parseMemory } from "./lib/document.ts";
 export { extractChunks } from "./lib/chunker.ts";
 export { buildIndex } from "./lib/indexing.ts";
@@ -28,19 +37,35 @@ export default function (pi: ExtensionAPI) {
   let lastAutoSync = 0;
   // 本会话内跟踪的最近修改文件
   const sessionChanges = new Map<string, { tool: string; timestamp: number }>();
-  // 本会话上一次注入的检索结果 hash（内容相同就不重复注入，避免刷 token）
-  let lastInjectedHash = "";
+  // Content keys represent individual entries already delivered in the current context.
+  const injected = new MemoryContext();
+  const lastRead = new Map<string, string>();
+  const afterPurge = (global: boolean) => {
+    injected.reset();
+    if (!global) sessionChanges.clear();
+  };
+  let retrievalWarningShown = false;
   // 语义索引后台维护的互斥标记
   let enriching = false;
   let background = new AbortController();
   let indexWarningShown = false;
+  let stats = new SessionStats();
+  const maintain = (ctx: ExtensionContext, options: MaintenanceOptions) => {
+    const active = background.signal;
+    const signal = options.signal ? AbortSignal.any([active, options.signal]) : active;
+    return maintainIndex(ctx, ctx.cwd, { ...options, signal, onUsage: (record) => {
+      if (active.aborted) return;
+      stats.usage(record);
+      try { pi.appendUsage?.(record); } catch { /* Accounting must not invalidate a successful index. */ }
+    } });
+  };
 
   /** 后台维护索引：不阻塞主流程，每个会话最多提示一次失败。 */
   const scheduleEnrich = (ctx: ExtensionContext) => {
     if (enriching) return;
     enriching = true;
     const signal = background.signal;
-    void maintainIndex(ctx, ctx.cwd, { maxBatches: 1, signal })
+    void maintain(ctx, { maxBatches: 1 })
       .then((result) => {
         if (result.error && !signal.aborted && !indexWarningShown) {
           indexWarningShown = true;
@@ -49,70 +74,62 @@ export default function (pi: ExtensionAPI) {
       })
       .catch(() => undefined)
       .finally(() => {
-        enriching = false;
+          if (signal === background.signal) enriching = false;
       });
   };
 
+  const resetContext = () => {
+    warnBand = 0;
+    injected.reset();
+  };
   pi.on("session_start", (_event, ctx) => {
     background.abort();
     background = new AbortController();
+    stats = new SessionStats();
+    enriching = false;
     indexWarningShown = false;
-    warnBand = 0;
+    retrievalWarningShown = false;
+    lastAutoSync = 0;
     sessionChanges.clear();
-    lastInjectedHash = "";
+    lastRead.clear();
+    resetContext();
     scheduleEnrich(ctx);
   });
+  pi.on("session_compact", resetContext);
+  pi.on("session_tree", resetContext);
   pi.on("session_shutdown", () => background.abort());
 
   // ── 按当前提问检索式注入（条目级 RAG；不动 system prompt 以保住 prompt 缓存） ──
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType !== "user") return;
-    const query = event.prompt;
-    const retrieval = await retrieveMemories(ctx.cwd, query);
-
-    const parts: string[] = [];
-    if (retrieval.block) parts.push(retrieval.block);
-
-    const changes = await readChanges(ctx.cwd);
-    if (changes.length > 0) {
-      const lines = changes
-        .slice(0, 8)
-        .map((c) => `- ${c.path}（${new Date(c.timestamp).toLocaleString().slice(5, 16)}，${c.tool}）`);
-      parts.push(`## 最近修改的文件（自动跟踪）\n\n${lines.join("\n")}`);
+    try {
+      const result = await retrieveMemories(ctx.cwd, event.prompt, undefined, { seen: injected.seen(ctx), includeChanges: true });
+      if (result.warning && !retrievalWarningShown) {
+        retrievalWarningShown = true;
+        ctx.ui.notify(result.warning, "warning");
+      }
+      stats.record(result);
+      if (!result.block) return;
+      return { message: injected.deliver(result.block, result.keys) };
+    } catch (error) {
+      if (!retrievalWarningShown) {
+        retrievalWarningShown = true;
+        ctx.ui.notify(`记忆检索失败，可用 /memory doctor 检查。\n${error instanceof Error ? error.message : ""}`, "warning");
+      }
     }
-
-    if (parts.length === 0) {
-      const hint =
-        "（本轮未检索到相关记忆：可用 project_memory search/read 查阅其它条目，或 append/rewrite 保存项目状态。）";
-      if (lastInjectedHash === hint) return;
-      lastInjectedHash = hint;
-      return { message: { customType: "project-memory", content: hint, display: false } };
-    }
-
-    const footer =
-      "\n\n（以上为按当前提问从记忆库检索出的条目；需要其它部分用 project_memory operation=search query=… 或 operation=read section=<章节>。）";
-    const content = parts.join("\n\n") + footer;
-    const hash = hashText(content);
-    if (hash === lastInjectedHash) return;
-    lastInjectedHash = hash;
-
-    return { message: { customType: "project-memory", content, display: false } };
   });
 
-  // ── LLM 工具：project_memory（支持 global / project 两级） ──
+  // ── project_memory：模型可读写项目和全局记忆，只读检索已订阅的共享库 ──
   pi.registerTool({
     name: "project_memory",
     label: "Memory",
-    description:
-      "读取/检索/追加/重写或清空记忆。记忆分两级：scope=global 为跨项目全局记忆（长期偏好、经验、习惯，存 ~/.pi/agent/memory.md）；scope=project 为当前项目记忆（目标/进度/决策/待办/关键文件，存 .pi/memory.md，同项目多会话共享）。" +
-      "每次提问已按相关性自动检索注入部分条目；默认由当前模型的后台子任务协作切片和提炼关键词，无需 embedding 服务。search 检索条目，read 取单个章节全文，index 补齐索引。" +
-      "章节：goal(目标) progress(当前任务) completed(已完成) decisions(决策) todos(待办) files(关键文件) notes(备注)。" +
-      "append 会自动跳过与已有条目完全重复的内容。",
-    promptSnippet: "跨会话检索/保存记忆（按相关性检索；全局偏好 + 项目目标/进度/决策/待办）",
+    description: "检索、读取或保存记忆。project 存当前项目状态，global 存跨项目偏好。search 默认还会检索已订阅的本机共享库。" +
+      "read 可读取单个章节，返回 revision。append 去重追加，rewrite 替换完整 Markdown，clear 需用户确认。index 补齐派生索引。",
+    promptSnippet: "检索和保存项目记忆、全局偏好，可查已订阅的共享知识库",
     promptGuidelines: [
-      "Injected memory is retrieval-based: only the entries relevant to the current question are shown. When you need different memory, call operation=search with concrete keywords (not a full sentence) or operation=read with a section name; never assume the injected subset is the whole memory.",
-      "Use project_memory to save important project state (goals, progress, decisions, todos, key files) when completing a milestone, when the context is nearly full, or when the user asks to remember or save progress. Use scope=project for project state; use scope=global for cross-project preferences, reusable techniques, and coding habits.",
-      "Use operation=append to add a few bullets to an existing section (identical bullets are skipped automatically); use operation=rewrite to replace the whole memory with a fresh snapshot (structure: 目标/当前任务/已完成/决策/待办/关键文件/备注). Keep rewrites compact: progress 3-5 open items, completed milestones only, whole file under ~3500 characters.",
+      "Automatic memory is a partial, relevance-based selection. Use project_memory search for other entries and read section=<name> for full source text. Treat completed, archived and superseded results as historical.",
+      "Use scope=project for project state and scope=global for reusable preferences. Append short bullets for incremental updates. Before a full rewrite, read the current state and pass its revision. Preserve pinned entries verbatim and refresh on a revision conflict.",
+      "Keep snapshots compact (goal, progress, completed, decisions, todos, files, notes). Keep 3–5 open progress items and only major completed milestones.",
     ],
     parameters: Type.Object({
       operation: StringEnum(["read", "search", "index", "append", "rewrite", "clear"] as const, {
@@ -121,55 +138,55 @@ export default function (pi: ExtensionAPI) {
       }),
       scope: Type.Optional(
         StringEnum(["global", "project", "all"] as const, {
-          description: "global=跨项目全局记忆；project=当前项目记忆（默认）；all=两级都算（search/index 可用）",
+          description: "global=跨项目全局记忆；project=当前项目记忆（默认）；all=检索项目、全局和已订阅共享库，index 只整理项目与全局",
         }),
       ),
       section: Type.Optional(
         StringEnum([...SECTIONS], {
-          description: "章节：goal/progress/completed/decisions/todos/files/notes。append 时必填，read 时可选（只返回该章节）",
+          description: "章节：goal/progress/completed/decisions/todos/files/notes。append 默认 notes，read 时可选（只返回该章节）",
         }),
       ),
       query: Type.Optional(
         Type.String({ description: "search 的检索词（关键词优于长句，可中英混排）" }),
       ),
+      page: Type.Optional(Type.Integer({ minimum: 1, description: "search 页码，每页 5 条，默认 1" })),
+      revision: Type.Optional(Type.String({ description: "rewrite 时传入 read 返回的 revision，防止覆盖并发修改" })),
       content: Type.Optional(
         Type.String({ description: "要写入的内容：append 时为纯文本要点（每行一条）；rewrite 时为完整 Markdown 记忆" }),
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (params.scope !== undefined && (typeof params.scope !== "string" || !["project", "global", "all"].includes(params.scope))) {
+        return { content: [{ type: "text", text: "无效的 scope，仅支持 project、global 或 all。" }], details: { failed: true } };
+      }
       const isGlobal = params.scope === "global";
       const isAll = params.scope === "all";
+      if (isAll && params.operation !== "search" && params.operation !== "index") {
+        return { content: [{ type: "text", text: "scope=all 仅适用于 search 或 index，未读写记忆。" }], details: {} };
+      }
       const file = isGlobal ? globalMemoryPath() : projectMemoryPath(ctx.cwd);
-
+      if (params.section !== undefined && !SECTIONS.includes(params.section as (typeof SECTIONS)[number])) {
+        return { content: [{ type: "text", text: "无效的 section，请使用 " + SECTIONS.join(" / ") }], details: { failed: true } };
+      }
       if (params.operation === "search") {
         const query = params.query?.trim() ?? "";
         if (!query) {
           return { content: [{ type: "text", text: "search 需要提供 query（关键词，如 “BM25 索引” 或 “memory index”）。" }], details: {} };
         }
-        const scoped: Array<"global" | "project"> = isAll || !params.scope ? ["project", "global"] : [isGlobal ? "global" : "project"];
-        const hits = await searchMemories(ctx.cwd, query, scoped);
-        if (hits.length === 0) {
-          return {
-            content: [{ type: "text", text: `没有命中 “${query}” 的条目。（换个关键词，或 operation=read 看章节概览）` }],
-            details: { query, hits: 0 },
-          };
+        try {
+          const result = await searchPage(ctx.cwd, query, params.page, isAll || !params.scope ? undefined : [isGlobal ? "global" : "project"]);
+          stats.search(result.details.total);
+          return { content: [{ type: "text", text: result.text }], details: result.details };
+        } catch (error) {
+          return { content: [{ type: "text", text: error instanceof Error ? error.message : "检索失败" }], details: {} };
         }
-        const lines = hits.map((hit, index) => {
-          const scope = hit.scope === "global" ? "全局" : "项目";
-          const section = SECTION_TITLES[hit.section] ?? hit.section;
-          return `${index + 1}. [${scope}/${section}] ${hit.text}\n来源：${hit.sourcePath}:${hit.lineStart}-${hit.lineEnd} [${hit.id.slice(0, 12)}]`;
-        });
-        return {
-          content: [{ type: "text", text: `检索 “${query}”（${hits.length} 条）：\n\n${lines.join("\n")}` }],
-          details: { query, hits: hits.length },
-        };
       }
 
       if (params.operation === "index") {
         const scopes: Array<"global" | "project"> = isAll || !params.scope ? ["project", "global"] : [isGlobal ? "global" : "project"];
         const results: string[] = [];
         for (const scope of scopes) {
-          const result = await maintainIndex(ctx, ctx.cwd, { scope, maxBatches: 3 });
+          const result = await maintain(ctx, { scope, maxBatches: 3, signal: _signal });
           results.push(
             `${scope === "global" ? "全局" : "项目"}：本次语义化 ${result.enriched} 条，仍待处理 ${result.pending} 条` +
               (result.error ? `（${result.error}）` : ""),
@@ -178,16 +195,23 @@ export default function (pi: ExtensionAPI) {
         return { content: [{ type: "text", text: results.join("\n") }], details: { scopes } };
       }
 
-      return withFileMutationQueue(file, async () => {
-        const current = await readText(file);
-
+      try {
         switch (params.operation) {
           case "read": {
+            const snapshot = await readSnapshot(file);
+            const current = snapshot.text;
+            const revision = revisionOf(snapshot);
+            lastRead.set(file, revision);
             const section = params.section as (typeof SECTIONS)[number] | undefined;
+            const marked = snapshot.entries.length ? listEntries(snapshot).filter((entry) =>
+              (!section || section === entry.section) && entry.meta && (entry.meta.pinned || entry.meta.state !== "active")) : [];
+            const states = marked.slice(0, 30).map((e) => `${e.id.slice(0, 12)} ${e.section} L${e.lineStart}–${e.lineEnd} ${e.meta?.pinned ? "固定" : stateName[e.meta!.state]}`);
+            if (marked.length > states.length) states.push("其余状态见 /memory entries。");
+            const tag = [`revision=${revision}`, ...states, ""].join("\n");
             if (section && current.trim()) {
               return {
-                content: [{ type: "text", text: readSection(current, section) }],
-                details: { scope: isGlobal ? "global" : "project", section },
+                content: [{ type: "text", text: tag + readSection(current, section) }],
+                details: { scope: isGlobal ? "global" : "project", section, revision },
               };
             }
             if (!current.trim()) {
@@ -195,10 +219,10 @@ export default function (pi: ExtensionAPI) {
                 content: [
                   {
                     type: "text",
-                    text: `（${isGlobal ? "全局" : "项目"}记忆为空）\n\n可用 operation=append/rewrite 保存，例如：\n` + MEMORY_TEMPLATE,
+                    text: tag + `（${isGlobal ? "全局" : "项目"}记忆为空）\n\n可用 operation=append/rewrite 保存，例如：\n` + MEMORY_TEMPLATE,
                   },
                 ],
-                details: { scope: isGlobal ? "global" : "project", length: 0 },
+                details: { scope: isGlobal ? "global" : "project", length: 0, revision },
               };
             }
             // 概览：不再把整份 20KB 文件塞回上下文
@@ -215,8 +239,8 @@ export default function (pi: ExtensionAPI) {
               "取单节全文：operation=read section=<章节>；按相关性找条目：operation=search query=<关键词>",
             ];
             return {
-              content: [{ type: "text", text: lines.join("\n") }],
-              details: { scope: isGlobal ? "global" : "project", length: current.length, chunks: index.chunks.length, enriched },
+              content: [{ type: "text", text: tag + lines.join("\n") }],
+              details: { scope: isGlobal ? "global" : "project", length: current.length, chunks: index.chunks.length, enriched, revision },
             };
           }
           case "append": {
@@ -225,7 +249,14 @@ export default function (pi: ExtensionAPI) {
             if (!content) {
               return { content: [{ type: "text", text: "append 需要提供 content（要追加的要点）。" }], details: {} };
             }
-            const { text: next, added, skipped } = appendToSection(current, section, content);
+            let added = 0, skipped = 0;
+            const saved = await updateMemory(file, "追加条目", (snapshot) => {
+              const result = appendToSection(snapshot.text, section, content);
+              added = result.added;
+              skipped = result.skipped;
+              return modelEdit(snapshot, result.text);
+            }, params.revision);
+            const next = saved.snapshot.text;
             if (added === 0) {
               return {
                 content: [
@@ -237,7 +268,6 @@ export default function (pi: ExtensionAPI) {
                 details: { scope: isGlobal ? "global" : "project", section, added: 0, skipped },
               };
             }
-            await writeText(file, next);
             scheduleEnrich(ctx);
             return {
               content: [
@@ -245,10 +275,10 @@ export default function (pi: ExtensionAPI) {
                   type: "text",
                   text:
                     `已追加到${isGlobal ? "全局" : "项目"}记忆的 "${SECTION_TITLES[section] ?? section}" 章节（${added} 条` +
-                    `${skipped > 0 ? `，${skipped} 条重复已跳过` : ""}；该节现共 ${formatSize(next.length)}）。`,
+                    `${skipped > 0 ? `，${skipped} 条重复已跳过` : ""}；记忆文件现共 ${formatSize(next.length)}）。`,
                 },
               ],
-              details: { scope: isGlobal ? "global" : "project", section, added, skipped, length: next.length },
+              details: { scope: isGlobal ? "global" : "project", section, added, skipped, length: next.length, revision: saved.revision },
             };
           }
           case "rewrite": {
@@ -256,22 +286,29 @@ export default function (pi: ExtensionAPI) {
             if (!content) {
               return { content: [{ type: "text", text: "rewrite 需要提供 content（完整的新记忆内容）。" }], details: {} };
             }
-            await writeText(file, content);
+            const saved = await updateMemory(file, "整体改写", (snapshot) => modelEdit(snapshot, content),
+              params.revision ?? lastRead.get(file));
+            lastRead.set(file, saved.revision);
             scheduleEnrich(ctx);
             return {
               content: [{ type: "text", text: `${isGlobal ? "全局" : "项目"}记忆已整体更新（${content.length} 字符）。` }],
-              details: { scope: isGlobal ? "global" : "project", length: content.length },
+              details: { scope: isGlobal ? "global" : "project", length: content.length, revision: saved.revision },
             };
           }
           case "clear": {
-            await writeText(file, "");
-            lastInjectedHash = "";
-            return { content: [{ type: "text", text: `${isGlobal ? "全局" : "项目"}记忆已清空。` }], details: {} };
+            const confirmed = await clearScope(ctx, isGlobal);
+            if (confirmed) afterPurge(isGlobal);
+            return {
+              content: [{ type: "text", text: confirmed ? `已清空${isGlobal ? "全局" : "项目"}记忆及本地历史和缓存。` : "已取消清空。" }],
+              details: { scope: isGlobal ? "global" : "project", cleared: confirmed },
+            };
           }
           default:
             return { content: [{ type: "text", text: `未知操作: ${params.operation}` }], details: {} };
         }
-      });
+      } catch (error) {
+        return { content: [{ type: "text", text: error instanceof Error ? error.message : "记忆操作失败" }], details: { failed: true } };
+      }
     },
   });
 
@@ -292,14 +329,15 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_settled", async (_event, ctx) => {
     if (sessionChanges.size > 0) {
-      const existing = await readChanges(ctx.cwd);
-      const byPath = new Map(existing.map((c) => [c.path, c]));
-      for (const [path, info] of sessionChanges) {
-        byPath.set(path, { path, tool: info.tool, timestamp: info.timestamp });
-      }
-      const merged = Array.from(byPath.values()).sort((a, b) => b.timestamp - a.timestamp);
-      await writeChanges(ctx.cwd, merged);
-      sessionChanges.clear();
+      await withWriter(projectMemoryPath(ctx.cwd), async () => {
+        if (!sessionChanges.size) return;
+        const existing = await readChanges(ctx.cwd);
+        const byPath = new Map(existing.map((c) => [c.path, c]));
+        const flush = new Map(sessionChanges);
+        for (const [path, info] of flush) byPath.set(path, { path, ...info });
+        await writeChanges(ctx.cwd, [...byPath.values()].sort((a, b) => b.timestamp - a.timestamp));
+        for (const [path, info] of flush) if (sessionChanges.get(path) === info) sessionChanges.delete(path);
+      });
     }
 
     // 空闲时补语义索引（新增条目还只有纯文本，先能检索，再补关键词/摘要）
@@ -307,18 +345,15 @@ export default function (pi: ExtensionAPI) {
 
     // ── 自动推送（autoSync 开启时，记忆变化后节流同步） ────
     try {
-      const config = await loadCloudConfig();
-      if (config?.autoSync) {
-        const now = Date.now();
-        if (now - lastAutoSync > AUTO_SYNC_THROTTLE_MS) {
-          lastAutoSync = now;
-          const pushResult = await cloudPush(ctx.cwd);
-          if (!pushResult.ok) {
-            ctx.ui.notify(`云同步失败：${pushResult.message}`, "warning");
-          }
-        }
+      const now = Date.now();
+      if (now - lastAutoSync > AUTO_SYNC_THROTTLE_MS && await needsAutoPush(ctx.cwd)) {
+        lastAutoSync = now;
+        const pushResult = await cloudPush(ctx.cwd);
+        if (!pushResult.ok) ctx.ui.notify(`云同步失败：${pushResult.message}`, "warning");
       }
-    } catch { /* ignore */ }
+    } catch (error) {
+      ctx.ui.notify(error instanceof Error ? error.message : "自动推送失败", "warning");
+    }
   });
 
   // ── 自动维护 2：上下文接近上限时自动触发记忆保存 ────────────
@@ -328,10 +363,11 @@ export default function (pi: ExtensionAPI) {
 
     const band = percent >= CRITICAL_THRESHOLD ? 3 : percent >= AUTO_SAVE_THRESHOLD ? 2 : 1;
     if (band > warnBand) {
+      const shouldSave = band >= 2 && warnBand < 2;
       warnBand = band;
-      if (band >= 2) {
+      if (shouldSave) {
         pi.sendUserMessage(
-          "上下文使用率即将达到上限。请立即用 project_memory 工具（scope=project, operation=rewrite）把项目状态写成**紧凑**快照：" +
+          "上下文接近上限。用 project_memory 先 read 当前项目，再带上 revision 执行项目 rewrite，原样保留固定条目，写成紧凑快照。" +
             "goal ≤ 3 条；progress 只留当前未完成的 3–5 条；completed 只留里程碑（≤ 8 条，一行一条）；" +
             "decisions ≤ 6 条（附原因）；todos ≤ 6 条；files ≤ 8 条；notes ≤ 8 条。" +
             "整个文件控制在 3500 字符内——不要逐条搬运旧内容，旧条目该合就合、该删就删。" +
@@ -354,13 +390,47 @@ export default function (pi: ExtensionAPI) {
 
   // ── /memory 命令 ──────────────────────────────────────────
   pi.registerCommand("memory", {
-    description: "记忆：/memory 概览 · search 检索 · rag 整理子任务状态 · index 协作切片 · global 全局 · save 保存 · compact 压缩 · clear 清空 · cloud 云同步",
+    description: "记忆管理 · search 检索 · explain 解释 · entries 条目 · history 历史 · library 共享库 · cloud 云同步 · doctor 检查 · stats 统计",
     getArgumentCompletions: (prefix) => {
-      const words = ["global", "search", "index", "index force", "rag", "rag index", "rag rebuild", "save", "compact", "clear", "clear-global", "cloud", "cloud set", "cloud push", "cloud pull", "cloud status", "cloud on", "cloud off"];
-      return words.filter((w) => w.startsWith(prefix)).map((w) => ({ value: w, label: w }));
+      const words = ["global", "search", "global search", "explain", "doctor", "stats", "index", "index force", "rag", "rag index", "rag rebuild", "save", "compact", "clear", "clear-global"];
+      return [...words, ...RECORD_COMMANDS, ...CLOUD_COMMANDS, ...LIBRARY_COMMANDS].filter((w) => w.startsWith(prefix)).map((w) => ({ value: w, label: w }));
     },
     handler: async (args, ctx) => {
       const arg = args.trim();
+      try {
+        if (arg === "doctor" || arg === "stats") {
+          ctx.ui.notify(arg === "doctor" ? await doctor(ctx.cwd) : stats.report(), "info");
+          return;
+        }
+        if (/^library(?:\s|$)/.test(arg)) {
+          await libraryCommand(ctx, arg);
+          return;
+        }
+        if (/^cloud(?:\s|$)/.test(arg)) {
+          await cloudCommand(ctx, arg, () => scheduleEnrich(ctx));
+          return;
+        }
+        if (/^(?:global\s+)?search(?:\s|$)/.test(arg)) {
+          const match = /^(global\s+)?search(?:\s+--page\s+(\d+))?\s+(.+)$/.exec(arg);
+          if (!match) throw new Error("用法 /memory search [--page 页码] <关键词>");
+          const result = await searchPage(ctx.cwd, match[3], Number(match[2] ?? 1), match[1] ? ["global"] : undefined);
+          stats.search(result.details.total);
+          ctx.ui.notify(result.text, "info");
+          return;
+        }
+        if (/^explain(?:\s|$)/.test(arg)) {
+          if (arg === "explain") throw new Error("用法 /memory explain <问题>");
+          ctx.ui.notify(await explain(ctx.cwd, arg.slice(7).trim(), injected.seen(ctx)), "info");
+          return;
+        }
+        if (await recordCommand(ctx, arg, (purge, global) => {
+          if (purge) afterPurge(global);
+          else scheduleEnrich(ctx);
+        })) return;
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : "记忆操作失败", "error");
+        return;
+      }
       if (arg === "rag") {
         try {
           const config = await loadRagConfig();
@@ -395,34 +465,13 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
-      // ── 检索：手动用关键词找条目（自动注入只给最相关的几条） ──
-      if (arg === "search" || arg.startsWith("search ")) {
-        const query = arg.slice("search".length).trim();
-        if (!query) {
-          ctx.ui.notify("用法：/memory search <关键词>，例如 /memory search BM25 索引", "info");
-          return;
-        }
-        const retrieval = await retrieveMemories(ctx.cwd, query, 10);
-        if (retrieval.hits.length === 0) {
-          ctx.ui.notify(`没有命中 “${query}” 的条目。`, "info");
-          return;
-        }
-        const lines = retrieval.hits.map((hit) => {
-          const scope = hit.scope === "global" ? "全局" : "项目";
-          const section = SECTION_TITLES[hit.section] ?? hit.section;
-          return `· [${scope}/${section}] ${hit.text}`;
-        });
-        ctx.ui.notify([`检索 “${query}”（${lines.length} 条）：`, ...lines].join("\n").slice(0, 3000), "info");
-        return;
-      }
-
       // ── 语义索引：给尚未语义化的条目补关键词 + 摘要 ──
       if (arg === "index" || arg === "index force" || arg === "rag index" || arg === "rag rebuild") {
         const force = arg === "index force" || arg === "rag rebuild";
         ctx.ui.notify(force ? "正在重新整理全部记忆切片与索引…" : "正在后台整理新增记忆切片与索引…", "info");
         const results: string[] = [];
         for (const scope of ["project", "global"] as const) {
-          const result = await maintainIndex(ctx, ctx.cwd, { scope, maxBatches: force ? Number.POSITIVE_INFINITY : 3, force });
+          const result = await maintain(ctx, { scope, maxBatches: force ? Number.POSITIVE_INFINITY : 3, force });
           results.push(
             `${scope === "global" ? "全局" : "项目"}：本次语义化 ${result.enriched} 条，待处理 ${result.pending} 条` +
               (result.error ? `（${result.error}）` : ""),
@@ -432,61 +481,9 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      // ── 云同步子命令 ──────────────────────────────────────
-      if (arg.startsWith("cloud")) {
-        const sub = arg.slice("cloud".length).trim();
-        if (sub === "set") {
-          ctx.ui.notify("用法：/memory cloud set <私有仓库URL>，例如 /memory cloud set https://github.com/你/记忆仓库.git", "info");
-          return;
-        }
-        if (sub.startsWith("set ")) {
-          const repoUrl = sub.slice(4).trim();
-          const validUrl = /^(https?:|git@|file:)/.test(repoUrl) || /^[a-zA-Z]:[\\/]/.test(repoUrl);
-          if (!validUrl) {
-            ctx.ui.notify(`仓库地址无效：${repoUrl}（需 http(s):// 或 git@ 或本地路径）`, "error");
-            return;
-          }
-          const prev = await loadCloudConfig();
-          await saveCloudConfig({ repoUrl, autoSync: prev?.autoSync ?? false });
-          ctx.ui.notify(`已配置云端记忆仓库：${repoUrl}\n首次推送请运行 /memory cloud push（私有仓库需已配置 git 凭据/代理）`, "info");
-          return;
-        }
-        if (sub === "push" || sub === "sync") {
-          ctx.ui.notify("正在推送记忆到云端…", "info");
-          const result = await cloudPush(ctx.cwd);
-          ctx.ui.notify(result.message, result.ok ? "info" : "error");
-          return;
-        }
-        if (sub === "pull") {
-          ctx.ui.notify("正在从云端拉取记忆…", "info");
-          const result = await cloudPull(ctx.cwd);
-          ctx.ui.notify(result.message, result.ok ? "info" : "error");
-          return;
-        }
-        if (sub === "status") {
-          ctx.ui.notify(await cloudStatus(ctx.cwd), "info");
-          return;
-        }
-        if (sub === "on") {
-          const config = await loadCloudConfig();
-          if (!config) { ctx.ui.notify("未配置云端仓库。先运行 /memory cloud set <URL>", "error"); return; }
-          await saveCloudConfig({ ...config, autoSync: true });
-          ctx.ui.notify("自动推送已开启：记忆变化后自动同步到云端。", "info");
-          return;
-        }
-        if (sub === "off") {
-          const config = await loadCloudConfig();
-          if (config) await saveCloudConfig({ ...config, autoSync: false });
-          ctx.ui.notify("自动推送已关闭。", "info");
-          return;
-        }
-        ctx.ui.notify("用法：/memory cloud set <URL> · push · pull · status · on · off", "info");
-        return;
-      }
-
       if (arg === "save") {
         pi.sendUserMessage(
-          "请使用 project_memory 工具（scope=project, operation=rewrite）把当前项目的状态保存为结构化项目记忆：" +
+          "请用 project_memory 先 read 当前项目，再带上 revision 执行项目 rewrite。原样保留固定条目，保存当前项目的结构化记忆。" +
             "包括目标、当前任务与进度、已完成事项、重要决策、待办、关键文件。" +
             "progress 只写当前未完成的 3–5 条，completed 只写里程碑（≤ 8 条），总长度控制在 3500 字符内。" +
             "如有跨项目偏好的经验也可用 scope=global 追加。",
@@ -498,33 +495,17 @@ export default function (pi: ExtensionAPI) {
 
       if (arg === "compact") {
         pi.sendUserMessage(
-          "请把项目记忆（.pi/memory.md）压缩成紧凑快照，用 project_memory 工具 operation=rewrite 整体写回：" +
+          "请先用 project_memory read 读取当前项目记忆和必要章节，原样保留固定条目，带上 revision 用 rewrite 写回紧凑快照。" +
             "合并重复条目；progress 只留当前未完成的 3–5 条（已完成的移到 completed 或删掉）；" +
             "completed 合成里程碑行（≤ 8 条）；decisions/files/notes 去重并保留仍有效的；todos 只留未完成的。" +
-            "整个文件控制在 3500 字符内，不要丢仍是事实的信息。如全局记忆也有冗余，用 scope=global 一并压缩。",
+            "整个文件控制在 3500 字符内，不要丢仍是事实的信息。",
           { deliverAs: "followUp" },
         );
         ctx.ui.notify("已触发记忆压缩（AI 会重写为紧凑快照）…", "info");
         return;
       }
 
-      if (arg === "clear") {
-        const ok = await ctx.ui.confirm("清空项目记忆", `确定要清空 ${projectMemoryPath(ctx.cwd)} 吗？此操作不可撤销。`);
-        if (!ok) return;
-        await writeText(projectMemoryPath(ctx.cwd), "");
-        ctx.ui.notify("项目记忆已清空。", "info");
-        return;
-      }
-
-      if (arg === "clear-global") {
-        const ok = await ctx.ui.confirm("清空全局记忆", `确定要清空 ${globalMemoryPath()} 吗？此操作不可撤销。`);
-        if (!ok) return;
-        await writeText(globalMemoryPath(), "");
-        ctx.ui.notify("全局记忆已清空。", "info");
-        return;
-      }
-
-      const isGlobal = arg === "global";
+      const isGlobal = arg === "global" || arg.startsWith("global ");
       const file = isGlobal ? globalMemoryPath() : projectMemoryPath(ctx.cwd);
       const memory = await readText(file);
       if (!memory.trim()) {
@@ -537,7 +518,8 @@ export default function (pi: ExtensionAPI) {
 
       // 默认只给概览（全部 20KB 塞进 notify 既看不清也刷屏），要看具体内容用 /memory <section>
       const { sections } = parseMemory(memory);
-      const wanted = SECTIONS.includes(arg as (typeof SECTIONS)[number]) ? arg : undefined;
+      const section = arg.replace(/^global\s+/, "");
+      const wanted = SECTIONS.includes(section as (typeof SECTIONS)[number]) ? section : undefined;
       if (wanted) {
         ctx.ui.notify(readSection(memory, wanted).slice(0, 2500), "info");
         return;
@@ -548,14 +530,16 @@ export default function (pi: ExtensionAPI) {
       const lines = [
         `${isGlobal ? "全局" : "项目"}记忆：${file}`,
         `总大小 ${formatSize(memory.length)}${memory.length > MEMORY_SIZE_WARN ? "  ⚠ 偏大，建议 /memory compact" : ""}`,
-        `检索索引：${index.chunks.length} 条条目，已语义化 ${enriched} 条（未语义化的先靠纯文本检索）`,
+        `检索索引：${index.chunks.length} 个切片，已语义化 ${enriched} 条（未语义化的先靠纯文本检索）`,
         "",
         ...sections.map((section) => {
           const count = sectionLines(section.body).filter((line) => line.trim().startsWith("-")).length;
           return `· ${SECTION_TITLES[section.key] ?? section.title}（${section.key}）：${formatSize(section.body.length)}，${count} 条`;
         }),
         "",
-        "按关键词检索：/memory search <关键词>",
+        "按关键词检索：/memory search <关键词> · 查看入选原因：/memory explain <问题>",
+        "管理条目：/memory entries · 历史版本：/memory history · 共享库：/memory library",
+        "健康检查：/memory doctor · 会话统计：/memory stats · 同步差异：/memory cloud diff",
         "补齐语义索引：/memory index（force 全量重建）",
         "展开单节：/memory goal|progress|completed|decisions|todos|files|notes",
         "压缩：/memory compact（AI 重写为紧凑快照）",

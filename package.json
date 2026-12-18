@@ -55,6 +55,7 @@
     "typescript": "^5.7.0"
   },
   "scripts": {
+    "eval:memory": "node --experimental-strip-types scripts/eval-memory-offline.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.mjs"
   }

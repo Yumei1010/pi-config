@@ -3,12 +3,14 @@ import { dirname, join } from "node:path";
 import { existsSync } from "node:fs";
 import { hashText, normalizeBullet } from "./document.ts";
 import { extractChunks } from "./chunker.ts";
-import { syncSource, databasePath } from "./store.ts";
+import { syncSource } from "./store.ts";
+import { withWriter } from "./repository.ts";
 import { readText, writeText, globalMemoryPath, projectMemoryPath } from "./files.ts";
 import { validateSlices } from "./semantic-slices.ts";
 import type { SemanticSlice } from "./semantic-slices.ts";
 const INDEX_FILE = "memory.index.json";
 const INDEX_VERSION = 5;
+export type MemoryScope = "project" | "global" | `library:${string}`;
 export interface IndexedChunk {
   id: string;
   section: string;
@@ -29,7 +31,7 @@ export interface IndexedChunk {
 
 export interface MemoryIndex {
   version: number;
-  scope: "global" | "project";
+  scope: MemoryScope;
   sourcePath: string;
   sourceHash: string;
   enrichedBy?: string;
@@ -44,7 +46,7 @@ function indexFilePath(memoryFile: string): string {
 
 /** 根据当前 Markdown 重建索引；已有的关键词/摘要按条目 id 复用 */
 export function buildIndex(
-  scope: "global" | "project",
+  scope: MemoryScope,
   memoryFile: string,
   md: string,
   previous: MemoryIndex | null,
@@ -121,13 +123,28 @@ export interface ScopeView {
   index: MemoryIndex;
 }
 
-export async function loadScopeView(cwd: string, scope: "global" | "project"): Promise<ScopeView | null> {
-  const file = scope === "global" ? globalMemoryPath() : projectMemoryPath(cwd);
+export async function loadSourceView(file: string, scope: MemoryScope): Promise<ScopeView | null> {
   const md = await readText(file);
-  const index = buildIndex(scope, file, md, await loadIndex(file));
-  if (md.trim() || existsSync(databasePath(file))) {
-    try { syncSource(index); } catch { /* Continue lexical search if SQLite is unavailable. */ }
-  }
   if (!md.trim()) return null;
+  const index = buildIndex(scope, file, md, await loadIndex(file));
   return { file, md, index };
+}
+
+/** Maintenance refreshes caches under the same lock as clear. Search is read-only. */
+export async function withScopeView<T>(
+  cwd: string, scope: "global" | "project", use: (view: ScopeView) => T,
+): Promise<T | null> {
+  const file = scope === "global" ? globalMemoryPath() : projectMemoryPath(cwd);
+  if (!existsSync(file)) return null;
+  return withWriter(file, async () => {
+    const view = await loadSourceView(file, scope);
+    if (view) {
+      try { syncSource(view.index); } catch { /* Continue lexical search if SQLite is unavailable. */ }
+    }
+    return view ? use(view) : null;
+  });
+}
+
+export function loadScopeView(cwd: string, scope: "global" | "project"): Promise<ScopeView | null> {
+  return withScopeView(cwd, scope, (view) => view);
 }
