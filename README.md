@@ -34,7 +34,7 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 | **provider-switch** | DeepSeek / OpenCode Go / Command Code 模型切换 | [README](extensions/provider-switch/README.md) |
 | **project-memory** | 两级记忆知识库 + 模型协作切片 + SQLite 入库 + BM25（可选向量混合检索） + GitHub 私有仓库云同步 | [README](extensions/project-memory/README.md) |
 | **command-chinese** | 指令说明汉化 + /all 指令一览 | [README](extensions/command-chinese/README.md) |
-| **session-auto-name** | 自动提取首条消息作为会话名称 | [README](extensions/session-auto-name/README.md) |
+| **session-auto-name** | 根据首条用户请求生成会话标题，记录命名用量并保留手动命名 | [README](extensions/session-auto-name/README.md) |
 
 ### 项目级技能（不在本包内）
 
@@ -131,7 +131,7 @@ pi 0.99 把 MCP、codemode（模型写 JS 批量调工具）、tool search 做�
 
 ### Command Code 接入
 
-Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 provider id `commandcode`（上游维护的模型目录，0.8.10 快照 115 个；本机 `--list-models` 可见 **72 个**——套餐过滤后的数量，见下节）。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。
+Command Code 由 **pi-commandcode-provider** 注册为 `commandcode`。用 `/login` 选 Command Code 走 OAuth，或设 `COMMAND_CODE_API_KEY`。当前可见模型由上游目录和套餐快照共同决定，用 `/commandcode-plan` 查看实际数量。
 
 > 0.8.0 是破坏性版本：`403 upgrade_required` 不再回退到 `/alpha/generate`，只走 Provider API（GOAT / Pro / Max 套餐都带 Provider API 权限），请求级超时与重试交给 pi 宿主；同时新增 `/commandcode-endpoint <模型id> auto|responses|chat-completions`（按模型固定走哪条 wire，存 `commandcode-routing.json`）和 `/commandcode-diagnostics`（可分享的诊断报告，只含状态与耗时、不含 prompt/凭据）。
 >
@@ -145,19 +145,19 @@ Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 pr
 
 ### Command Code 套餐过滤（commandcode-plan）
 
-`/provider/v1/models` 返回的是**全部** 115 个模型，与套餐无关；套餐外模型只在真正推理时回 `403 MODEL_NOT_IN_PLAN`。pi 的模型选择器没有「隐藏模型」能力（`models.json` 只能覆盖、不能删），所以由 `extensions/commandcode-plan` 在 provider 注册**之前**换掉目录：
+`/provider/v1/models` 返回公开目录，套餐外模型可能在推理时返回 `403 MODEL_NOT_IN_PLAN`。[commandcode-plan](extensions/commandcode-plan/README.md) 在 provider 注册前完成过滤。
 
 1. 读可用性快照 `~/.pi/agent/commandcode-available.json`（`scripts/commandcode-plan-probe.mjs` 生成的探测结果）
-2. 拉一次公开模型目录（该端点不需要鉴权），只保留快照里 `ok` 的模型
-3. 把过滤后的目录写进 `COMMANDCODE_MODELS_URL`（`data:` URL）**并**重写 provider 的模型缓存——provider 冷启动先读缓存注册，后台 refresh 再从 `data:` URL 取，两条路径都是过滤后的列表
+2. 获取公开目录，只保留快照里 `ok` 的模型。离线或目录请求失败时改用本地模型缓存。
+3. 让冷启动缓存与后台刷新的 `data:` 目录使用同一份过滤结果。会话启动后恢复 `COMMANDCODE_MODELS_URL`，避免传给子进程。
 
-刷新快照：`/commandcode-plan refresh`（或 `node scripts/commandcode-plan-probe.mjs`），然后 `/reload`。探测对每个模型发一个 `max_tokens=16` 的最小请求，6 路并发、全量约 30–60 秒；403 不计费，通过的请求成本可忽略。
+运行 `/commandcode-plan refresh` 或 `node scripts/commandcode-plan-probe.mjs` 全量探测，完成后用 `/reload` 加载。每个模型会收到一次真实推理请求，可能消耗额度。`--ids a,b` 只诊断指定模型，不写快照。空目录、无效 ID、全部请求失败均保留原快照。
 
 本机 2026-12-16 快照：**72 / 115 可用**。其余分族：19 个 `Pro 以上`、11 个 `Provider 以上`、2 个 `Max 以上`、4 个 400、2 个 404、2 个 403、1 个 503、1 个 `upstream_refused`、1 个区域不可用。
 
 注意：
-- `/commandcode-status` 的 `endpoint:` 行会显示 `data:application/json;base64,…` 前缀（provider 的红版权仅脱敏 host/path），属预期；看过滤结果用 `/commandcode-plan`。
-- 快照缺失/不合法，或你自己设了 `COMMANDCODE_MODELS_URL`（镜像/代理）时，本扩展不做任何事，退回显示全部模型。
+- `/commandcode-status` 的 `endpoint:` 行可能显示 `data:application/json;base64,…` 前缀。查看过滤结果用 `/commandcode-plan`。
+- 快照缺失或无效时不进行套餐过滤。自定义 `COMMANDCODE_MODELS_URL` 镜像或代理由 provider 自行处理。
 - 快照超过 14 天后 `/commandcode-plan` 会提醒重新探测（换套餐后会变）。
 
 ## 指令速查
@@ -166,7 +166,7 @@ Command Code 只有一条接入路径：**pi-commandcode-provider** 注册的 pr
 
 | 命令 | 功能 |
 |------|------|
-| `/switch [ds\|go\|cc\|provider/model]` | 切换模型提供方（`cc`/`cco`/`commandcode` 都是 Command Code） |
+| `/switch [ds\|go\|cc\|provider/model]` | 无参数时显示三个提供方当前可用的模型，支持含斜杠的模型 ID |
 | `/health` | 检查各 provider 的凭据配置与 API 连通性 |
 | `/commandcode-quota` | 查看 Command Code 账号用量与配额（Provider API 版） |
 | `/commandcode-status` | 查看 Command Code provider 诊断信息 |
@@ -241,7 +241,7 @@ pi config   # TUI 中启用/禁用包内单个插件，Tab 切换全局/项目�
 
 - **provider-switch**：OpenCode Go 的 API Key 需配置在 `auth.json` 的 `opencode-go` 条目，或设置环境变量 `OPENCODE_API_KEY`（否则 `/switch go` 会提示没有可用 Key）
 - **Command Code**：`/login` 选 Command Code 走 OAuth（凭据存在 `auth.json` 的 `commandcode` 条目），或设 `COMMAND_CODE_API_KEY`。
-  pi-commandcode-provider 的凭据回退链还会读取 `auth.json` 里早期留下的 `command-code` 条目（`{ type: "api_key", key: "user_xxx" }`），所以不重新登录也能用；`/health` 会标出这个来源。无凭据时 provider 仍会注册但不可用，`/switch cc` 会提示先登录
+  pi-commandcode-provider 也兼容 `auth.json` 里的旧 `command-code` 条目。`/health` 使用 Pi 解析后的凭据及来源类别，公开的 Command Code 目录检查不带凭据。
 - **project-memory 云同步**：私有仓库需已配置 git 凭据/代理
 
 ## 开发本仓库

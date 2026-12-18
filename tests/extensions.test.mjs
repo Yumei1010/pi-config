@@ -43,6 +43,7 @@ async function sandbox(t) {
   const dir = await mkdtemp(join(tmpdir(), "pi-config-test-"));
   const old = { ...process.env };
   process.env.PI_CODING_AGENT_DIR = dir;
+  delete process.env.PI_OFFLINE;
   delete process.env.COMMANDCODE_MODELS_URL;
   delete process.env.COMMANDCODE_MODELS_CACHE;
   delete process.env.COMMANDCODE_AVAILABLE_CACHE;
@@ -176,10 +177,12 @@ test("plan leaves an externally configured model endpoint unchanged", async (t) 
 });
 
 test("health checks run concurrently and do not expose credentials or obsolete cookie warnings", async (t) => {
-  const dir = await sandbox(t);
+  await sandbox(t);
   const secret = "test-secret-123456789";
-  await writeFile(join(dir, "auth.json"), JSON.stringify(Object.fromEntries(["deepseek", "opencode-go", "commandcode"].map((key) => [key, { key: secret }]))));
   const h = harness();
+  h.ctx.modelRegistry.getAll = () => [];
+  h.ctx.modelRegistry.getProviderAuthStatus = () => ({ configured: true, source: "stored" });
+  h.ctx.modelRegistry.getApiKeyForProvider = async () => secret;
   providerSwitch(h.pi);
   const pending = [];
   t.mock.method(globalThis, "fetch", () => new Promise((resolve) => pending.push(resolve)));

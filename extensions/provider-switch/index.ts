@@ -27,44 +27,64 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readFile } from "node:fs/promises";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { join } from "node:path";
 
-/** 各 provider 支持的 API Key 环境变量（/health 里作为 auth.json 之外的凭据来源） */
-const PROVIDER_ENV_KEYS: Record<string, string> = {
-  deepseek: "DEEPSEEK_API_KEY",
-  "opencode-go": "OPENCODE_API_KEY",
-  commandcode: "COMMAND_CODE_API_KEY",
+// 只维护快捷键策略。菜单、快捷键和健康检查都以 Pi 运行时的目录和认证为准。
+const PROVIDERS = [
+  {
+    id: "deepseek", aliases: ["ds", "deepseek"], env: "DEEPSEEK_API_KEY",
+    modelsUrl: "https://api.deepseek.com/v1/models",
+    preferred: ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"],
+  },
+  {
+    id: "opencode-go", aliases: ["go", "opencode-go", "opencode"], env: "OPENCODE_API_KEY",
+    modelsUrl: "https://opencode.ai/zen/go/v1/models",
+    preferred: ["deepseek-v4-flash"],
+  },
+  {
+    id: "commandcode", aliases: ["cc", "cco", "cc-oauth", "commandcode"], env: "COMMAND_CODE_API_KEY",
+    modelsUrl: "https://api.commandcode.ai/provider/v1/models",
+    preferred: [],
+  },
+];
+
+const AUTH_SOURCES = {
+  stored: "auth.json / 登录", runtime: "运行时", environment: "环境变量",
+  fallback: "provider 回退凭据", models_json_key: "models.json", models_json_command: "凭据命令",
 };
 
-/**
- * 判断凭据值是否可用。
- *
- * pi-commandcode-provider 在未配置时会返回字面量 "$COMMAND_CODE_API_KEY" 作为占位，
- * 直接当真值会把未登录的 provider 误报为已配置。
- */
-function isUsableCredential(value: string | undefined): value is string {
-  return typeof value === "string" && value.length > 0 && !value.startsWith("$");
-}
+async function checkProvider(ctx: ExtensionContext, { id, env, modelsUrl }: typeof PROVIDERS[number]) {
+  const registry = ctx.modelRegistry;
+  const status = registry.getProviderAuthStatus(id);
+  const name = id.padEnd(13);
+  // 交给 Pi 解析 OAuth、环境变量和 !command。原始 auth.json 中的表达式不能用作 Bearer。
+  const key = status.configured ? (await registry.getApiKeyForProvider(id))?.trim() : undefined;
+  const usable = key && !key.startsWith("$") && !key.startsWith("!") && !/^COMMAND_?CODE_API_KEY$/.test(key);
+  const source = status.source ? AUTH_SOURCES[status.source] : "Pi";
+  const credential = usable
+    ? `  ✅ ${name} 已配置（${source}）`
+    : `  ❌ ${name} 凭据不可用（检查 auth.json / ${env} / /login）`;
 
-// 深色下可读的模型列表（用于交互选择器）
-const OPTIONS: Array<{ provider: string; model: string; label: string }> = [
-  { provider: "deepseek", model: "deepseek-flash", label: "DeepSeek 直连 · V4.1 Flash" },
-  { provider: "deepseek", model: "deepseek-v4-pro", label: "DeepSeek 直连 · V4 Pro" },
-  { provider: "opencode-go", model: "deepseek-v4-flash", label: "OpenCode Go · DeepSeek V4 Flash" },
-  { provider: "opencode-go", model: "deepseek-v4-pro", label: "OpenCode Go · DeepSeek V4 Pro" },
-  { provider: "opencode-go", model: "kimi-k2.7-code", label: "OpenCode Go · Kimi K2.7 Code" },
-  { provider: "opencode-go", model: "kimi-k3", label: "OpenCode Go · Kimi K3" },
-  { provider: "opencode-go", model: "glm-5.2", label: "OpenCode Go · GLM 5.2" },
-  { provider: "opencode-go", model: "grok-4.5", label: "OpenCode Go · Grok 4.5" },
-  { provider: "opencode-go", model: "qwen3.7-max", label: "OpenCode Go · Qwen 3.7 Max" },
-  { provider: "opencode-go", model: "qwen3.7-plus", label: "OpenCode Go · Qwen 3.7 Plus" },
-  { provider: "opencode-go", model: "minimax-m3", label: "OpenCode Go · MiniMax M3" },
-  { provider: "opencode-go", model: "gpt-5.6-luna", label: "OpenCode Go · GPT 5.6 Luna" },
-  { provider: "opencode-go", model: "hy3", label: "OpenCode Go · Hy3" },
-  { provider: "opencode-go", model: "mimo-v2.5", label: "OpenCode Go · MiMo V2.5" },
-];
+  // 自定义 baseUrl 可能使用代理专属凭据，不能拿它请求另一个站点的官方目录。
+  const models = registry.getAll().filter((model) => model.provider === id);
+  const origin = new URL(modelsUrl).origin;
+  if (models.some((model) => !model.baseUrl?.startsWith(origin + "/") && model.baseUrl !== origin)) {
+    return { credential, connectivity: `  —  ${name} 使用自定义端点，已跳过官方目录检查` };
+  }
+  const start = Date.now();
+  let connectivity: string;
+  try {
+    const response = await fetch(modelsUrl, {
+      headers: usable && models.length && id !== "commandcode" ? { Authorization: `Bearer ${key}` } : {},
+      signal: AbortSignal.timeout(10_000),
+      redirect: "error",
+    });
+    await response.body?.cancel();
+    connectivity = `  ${response.ok ? "✅" : "❌"} ${name} HTTP ${response.status} (${Date.now() - start}ms)`;
+  } catch {
+    connectivity = `  ❌ ${name} 连接失败 (${Date.now() - start}ms)`;
+  }
+  return { credential, connectivity };
+}
 
 // DeepSeek 官方兼容参数（与 pi 内置 deepseek 一致）
 const DEEPSEEK_COMPAT = {
@@ -81,23 +101,50 @@ const OPENAI_COMPAT_SAFE = {
   supportsReasoningEffort: false,
 };
 
-/**
- * 按优先级从「有凭据的可用模型」里挑第一个。
- *
- * 内建 provider 的模型目录会随 pi 升级变动（0.86 就把 deepseek 的 id 改了名），
- * 写死模型 id 的快捷方式会在升级后失效，因此这里动态解析并在必要时回退到该 provider
- * 的第一个可用模型。
- */
-function pickFirstAvailable(
-  ctx: ExtensionContext,
-  provider: string,
-  preferred: string[],
-): string | undefined {
-  const available = ctx.modelRegistry.getAvailable().filter((m) => m.provider === provider);
-  for (const id of preferred) {
-    if (available.some((m) => m.id === id)) return id;
+async function chooseModel(arg: string, ctx: ExtensionContext) {
+  const slash = arg.indexOf("/");
+  if (slash > 0 && slash < arg.length - 1) {
+    // 只拆首个斜杠。显式输入允许访问任意 provider，以及自身含斜杠的模型 ID。
+    const model = ctx.modelRegistry.find(arg.slice(0, slash), arg.slice(slash + 1));
+    if (!model) ctx.ui.notify(`模型不存在：${arg}`, "error");
+    return model;
   }
-  return available[0]?.id;
+
+  const available = ctx.modelRegistry.getAvailable();
+  if (!arg) {
+    const items = new Map<string, typeof available[number]>(PROVIDERS.flatMap(({ id }) => available
+      .filter((model) => model.provider === id)
+      .map((model) => [`${id}/${model.id}  —  ${model.name}`, model] as const)));
+    if (items.size === 0) {
+      ctx.ui.notify("没有可用的模型，请先 /login 或运行 /health。", "error");
+      return;
+    }
+    const picked = await ctx.ui.select("切换模型（DeepSeek / Go / Command Code）", [...items.keys()]);
+    if (!picked) return;
+    const model = items.get(picked);
+    // 选择框打开期间 provider 后台可能已刷新目录。
+    if (!model) return;
+    const current = ctx.modelRegistry.find(model.provider, model.id);
+    if (!current) ctx.ui.notify("模型目录已更新，所选模型已下架。请重新运行 /switch。", "warning");
+    return current;
+  }
+
+  const target = PROVIDERS.find(({ aliases }) => aliases.includes(arg));
+  if (!target) {
+    ctx.ui.notify(`未知参数 "${arg}"。用法 /switch [ds|go|cc|provider/model]`, "error");
+    return;
+  }
+  const candidates = available.filter((m) => m.provider === target.id);
+  if (!candidates.length) {
+    ctx.ui.notify(`没有可用的 ${target.id} 模型，请检查 ${target.env} 或 /login。可运行 /health 检查凭据。`, "error");
+    return;
+  }
+  if (target.id === "commandcode") return candidates.find((m) => m.id.includes("sonnet")) ?? candidates[0];
+  for (const id of target.preferred) {
+    const match = candidates.find((m) => m.id === id);
+    if (match) return match;
+  }
+  return candidates[0];
 }
 
 export default function (pi: ExtensionAPI) {
@@ -196,154 +243,28 @@ export default function (pi: ExtensionAPI) {
   // ── /switch 命令 ───────────────────────────────────────────
   pi.registerCommand("switch", {
     description: "在 DeepSeek 直连 / OpenCode Go / Command Code 之间切换模型",
-    getArgumentCompletions: (prefix) => {
-      const words = ["ds", "go", "cc", "cco", "deepseek", "opencode-go", "commandcode", "cc-oauth"];
-      return words.filter((w) => w.startsWith(prefix)).map((w) => ({ value: w, label: w }));
-    },
+    getArgumentCompletions: (prefix) => PROVIDERS.flatMap(({ aliases }) => aliases)
+      .filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value })),
     handler: async (args, ctx) => {
-      const arg = args.trim();
-      let provider = "";
-      let modelId = "";
-
-      // 快捷别名
-      if (arg === "" ) {
-        // 交互选择
-        const items = OPTIONS.map((o) => `${o.provider}/${o.model}  —  ${o.label}`);
-        const picked = await ctx.ui.select("切换模型（DeepSeek / Go / Command Code）", items);
-        if (!picked) return;
-        const idx = items.indexOf(picked);
-        provider = OPTIONS[idx].provider;
-        modelId = OPTIONS[idx].model;
-      } else if (arg === "ds" || arg === "deepseek") {
-        // pi 0.86 起内建 deepseek 目录由 deepseek-v4-flash 变为 deepseek-flash，
-        // 写死模型 id 会在升级后失效，因此按优先级动态解析。
-        provider = "deepseek";
-        const picked = pickFirstAvailable(ctx, provider, ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"]);
-        if (!picked) {
-          ctx.ui.notify(`没有可用的 ${provider} 模型：请检查 auth.json 的 deepseek 条目或 DEEPSEEK_API_KEY`, "error");
-          return;
-        }
-        modelId = picked;
-      } else if (arg === "go" || arg === "opencode" || arg === "opencode-go") {
-        provider = "opencode-go";
-        modelId = "deepseek-v4-flash";
-      } else if (arg === "cc" || arg === "cco" || arg === "cc-oauth" || arg === "commandcode") {
-        // Command Code 只有一条路径：捆绑的 pi-commandcode-provider 注册的 "commandcode"。
-        // 模型目录由上游维护且随时可能变化，因此动态挑一个默认模型（优先 Sonnet）。
-        provider = "commandcode";
-        const candidates = ctx.modelRegistry.getAvailable().filter((m) => m.provider === provider);
-        const preferred = candidates.find((m) => m.id.includes("sonnet")) ?? candidates[0];
-        if (!preferred) {
-          ctx.ui.notify(
-            "没有可用的 Command Code 模型：请先 /login 选择 Command Code，或设置 COMMAND_CODE_API_KEY",
-            "error",
-          );
-          return;
-        }
-        modelId = preferred.id;
-      } else if (arg.includes("/")) {
-        // 用 indexOf 只拆第一个斜杠，模型 id 本身可能含斜杠（如 deepseek/deepseek-v4-flash）
-        const idx = arg.indexOf("/");
-        provider = arg.slice(0, idx);
-        modelId = arg.slice(idx + 1);
-      } else {
-        ctx.ui.notify(`未知参数 "${arg}"。用法: /switch [ds|go|cc|provider/model]`, "error");
-        return;
-      }
-
-      const model = ctx.modelRegistry.find(provider, modelId);
-      if (!model) {
-        ctx.ui.notify(`模型不存在: ${provider}/${modelId}`, "error");
-        return;
-      }
-
-      const ok = await pi.setModel(model);
-      if (!ok) {
-        ctx.ui.notify(`切换失败：${provider}/${modelId} 没有可用的 API Key`, "error");
-        return;
-      }
-      ctx.ui.notify(`已切换到 ${provider}/${modelId}`, "info");
+      const model = await chooseModel(args.trim(), ctx);
+      if (!model) return;
+      const name = `${model.provider}/${model.id}`;
+      if (await pi.setModel(model)) ctx.ui.notify(`已切换到 ${name}`, "info");
+      else ctx.ui.notify(`切换失败：${name} 没有可用的 API Key`, "error");
     },
   });
 
-  // ── /health 命令：健康检查 ────────────────────────────────
   pi.registerCommand("health", {
     description: "检查各 provider 的认证与连通性",
     handler: async (_args, ctx) => {
-      const lines: string[] = ["🔍 Provider 健康检查\n"];
-      // commandcode = 捆绑的 pi-commandcode-provider（OAuth /login）注册的 provider
-      const providers = ["deepseek", "opencode-go", "commandcode"];
-
-      // 1. 凭据来源：auth.json → 环境变量 → modelRegistry（涵盖 /login OAuth 凭据）
-      //    只看 auth.json 会把用环境变量或登录方式配置的 provider 误报为未配置。
-      lines.push("▍凭据配置");
-      const auth = await readAuthJson();
-      const keys = new Map<string, string>();
-      for (const prov of providers) {
-        let key = auth?.[prov]?.key;
-        let source = key ? "auth.json" : "";
-        if (!isUsableCredential(key)) {
-          const envName = PROVIDER_ENV_KEYS[prov];
-          key = envName ? process.env[envName] : undefined;
-          if (isUsableCredential(key)) source = envName;
-        }
-        if (!isUsableCredential(key)) {
-          try {
-            key = await ctx.modelRegistry.getApiKeyForProvider(prov);
-            if (isUsableCredential(key)) source = "凭据存储/登录";
-          } catch { /* 未配置的 provider 可能直接抛错 */ }
-        }
-        // pi-commandcode-provider 的凭据回退链会把 auth.json 里的 command-code 条目
-        // （早期 provider-switch 自建 provider 时代留下的那个）也当命令名 provider 的 key，
-        // 所以这里单独标出来源，避免看到 ✅ 但不知道 key 从哪来。
-        if (prov === "commandcode" && !isUsableCredential(key) && isUsableCredential(auth?.["command-code"]?.key)) {
-          key = auth["command-code"].key;
-          source = "auth.json（command-code 条目）";
-        }
-        if (isUsableCredential(key)) {
-          keys.set(prov, key);
-          lines.push(`  ✅ ${prov.padEnd(13)} 已配置（${source}）`);
-        } else {
-          lines.push(`  ❌ ${prov.padEnd(13)} 未配置凭据（auth.json / ${PROVIDER_ENV_KEYS[prov] ?? "环境变量"} / /login）`);
-        }
-      }
-
-      // 2. 并发检查 models 端点（公开目录可达不代表推理凭据有效）
-      lines.push("\n▍API 连通性");
-      const tests: Array<[string, string]> = [
-        ["deepseek", "https://api.deepseek.com/v1/models"],
-        ["opencode-go", "https://opencode.ai/zen/go/v1/models"],
-        ["commandcode", "https://api.commandcode.ai/provider/v1/models"],
-      ];
-      const results = await Promise.all(tests.map(async ([prov, url]) => {
-        const key = keys.get(prov);
-        const t0 = Date.now();
-        try {
-          const res = await fetch(url, {
-            headers: key ? { Authorization: `Bearer ${key}` } : {},
-            signal: AbortSignal.timeout(10000),
-          });
-          const ms = Date.now() - t0;
-          await res.body?.cancel();
-          return `  ${res.ok ? "✅" : "❌"} ${prov.padEnd(13)} HTTP ${res.status} (${ms}ms)`;
-        } catch {
-          return `  ❌ ${prov.padEnd(13)} 连接失败 (${Date.now() - t0}ms)`;
-        }
-      }));
-      lines.push(...results, "  models 端点可达仅表示目录可访问，不代表凭据或套餐可推理。");
-
-      const report = lines.join("\n");
+      const results = await Promise.all(PROVIDERS.map((provider) => checkProvider(ctx, provider)));
+      const report = [
+        "🔍 Provider 健康检查\n", "▍凭据配置",
+        ...results.map((r) => r.credential),
+        "\n▍API 连通性", ...results.map((r) => r.connectivity),
+        "  models 端点可达仅表示目录可访问，不代表凭据或套餐可推理。",
+      ].join("\n");
       ctx.ui.notify(report, report.includes("❌") ? "warning" : "info");
     },
   });
-}
-
-/** 读取 auth.json */
-async function readAuthJson(): Promise<Record<string, { key?: string }> | null> {
-  try {
-    const raw = await readFile(join(getAgentDir(), "auth.json"), "utf-8");
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
 }

@@ -7,22 +7,22 @@
 | 状态 | 内容 |
 |------|------|
 | `s1` | 当前模型 |
-| `s2` | 上下文使用率 / 模型上下文窗口 |
+| `s2` | 上下文使用率 / 实际生效的上下文窗口 |
 | `s3` | 累计输入 tokens |
 | `s4` | 累计输出 tokens |
-| `s5` | 缓存命中率（最新消息瞬时值） |
-| `s6` | 会话费用（provider 真实计费，美元；0 时不显示） |
+| `s5` | 最新一条助手回复的缓存命中率 |
+| `s6` | 会话费用（美元，0 时不显示） |
 
 ## 数据口径
 
-与内置 footer 完全一致（对齐 `dist/modes/interactive/components/footer.js`）：
+用量统计对齐 Pi 内置 footer 和 `/session`。
 
-- 统计范围：`getEntries()` 里所有 assistant 消息、带 `usage` 的 toolResult 消息、`branch_summary` / `compaction` 条目
-- 费用：provider 返回的真实 `usage.cost.total`（美元），不硬编码模型价格
-- 缓存命中率：**最新一条** assistant 消息的 `cacheRead / (input + cacheRead + cacheWrite)`
-- 格式化：≥10k 取整，<10k 保留一位小数
+- 输入、输出和费用跨分支、跨压缩累计。除了助手回复、工具结果和摘要，还计入缓存预热、自动命名等独立 `usage` 记录。
+- 费用取自 Pi 的 `usage.cost.total`，可能来自服务商账单，也可能由 Pi 按模型价格估算。
+- 缓存命中率只用最新一条助手回复的 `cacheRead / (input + cacheRead + cacheWrite)`。分母为 0 时显示 `--`。
+- 使用路由模型时，窗口取自 `getContextUsage()`。刚压缩后用量未知，仍显示已知窗口，例如 `?/128k`。
 
-刷新时机：`session_start`、`agent_end`、`session_compact`、`session_tree` 全量重扫；`model_select` 立即刷新模型信息。最新 assistant 消息的提示 Token 为 0 时，缓存命中率显示 `--`，不会沿用上一条消息的比例。
+启动会话、结束一轮代理运行、切换模型、压缩、切换分支和更改标题时刷新。后台预热等独立用量会在下次刷新时计入。
 
 ## 为什么不显示订阅配额
 

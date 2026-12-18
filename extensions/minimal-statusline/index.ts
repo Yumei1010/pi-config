@@ -1,9 +1,9 @@
 /**
  * 极简状态栏 - 多彩版
  *
- * 数据口径与内置 footer 完全一致（对齐 dist/modes/interactive/components/footer.js）：
- * - 统计范围：getEntries() 中所有 assistant 消息、带 usage 的 toolResult 消息、branch_summary/compaction 条目
- * - 费用：使用 provider 返回的真实 usage.cost.total（美元），不再硬编码模型价格
+ * 对齐内置 footer 的会话用量统计（dist/modes/interactive/components/footer.js）：
+ * - 统计范围：assistant、toolResult、branch_summary、compaction 和独立 usage 条目
+ * - 费用：使用 Pi 的 usage.cost.total（美元），不硬编码模型价格
  * - 缓存命中率：最新一条 assistant 消息的 cacheRead/(input+cacheRead+cacheWrite)
  * - 数字格式化：复用内置 formatTokens 逻辑（>=10k 取整，<10k 保留一位小数）
  *
@@ -11,7 +11,7 @@
  * 需要看配额时用 `/commandcode-quota`（Command Code 官方 provider 扩展自带）。
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 /** 与内置 footer 相同的数字格式化（10k 以下保留一位小数，以上取整） */
 function formatTokens(count: number): string {
@@ -22,67 +22,46 @@ function formatTokens(count: number): string {
   return `${Math.round(count / 1000000)}M`;
 }
 
-interface Stats {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-  /** 最新一条 assistant 消息的缓存命中率（百分比），无则 undefined */
-  cacheHitRate: number | undefined;
+function entryUsage(entry: SessionEntry) {
+  switch (entry.type) {
+    case "message":
+      if (entry.message.role === "assistant" || entry.message.role === "toolResult") return entry.message.usage;
+      return undefined;
+    case "usage":
+    case "branch_summary":
+    case "compaction":
+      return entry.usage;
+  }
+}
+
+/** 会话累计值跨分支和压缩，缓存命中率只看最近一次主对话回复。 */
+function summarize(entries: readonly SessionEntry[]) {
+  let input = 0, output = 0, cost = 0;
+  let cacheHitRate: number | undefined;
+  for (const entry of entries) {
+    const usage = entryUsage(entry);
+    if (!usage) continue;
+    input += usage.input;
+    output += usage.output;
+    cost += usage.cost?.total ?? 0;
+    if (entry.type === "message" && entry.message.role === "assistant") {
+      const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+      cacheHitRate = promptTokens > 0 ? (usage.cacheRead / promptTokens) * 100 : undefined;
+    }
+  }
+  return { input, output, cost, cacheHitRate };
 }
 
 export default function (pi: ExtensionAPI) {
-  let stats: Stats = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, cacheHitRate: undefined };
-
-  /** 全量重扫会话，口径与内置 footer 完全一致 */
-  function scanHistory(ctx: ExtensionContext) {
-    const next: Stats = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, cacheHitRate: undefined };
-    try {
-      for (const entry of ctx.sessionManager.getEntries()) {
-        if (entry.type === "message" && entry.message.role === "assistant") {
-          const u = entry.message.usage;
-          if (!u) continue;
-          next.input += u.input;
-          next.output += u.output;
-          next.cacheRead += u.cacheRead;
-          next.cacheWrite += u.cacheWrite;
-          next.cost += u.cost?.total ?? 0;
-
-          // 与内置 footer 相同：只用最新一条 assistant 消息算命中率
-          const promptTokens = u.input + u.cacheRead + u.cacheWrite;
-          if (promptTokens > 0) {
-            next.cacheHitRate = (u.cacheRead / promptTokens) * 100;
-          } else {
-            next.cacheHitRate = undefined;
-          }
-        } else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
-          const u = entry.message.usage;
-          next.input += u.input;
-          next.output += u.output;
-          next.cacheRead += u.cacheRead;
-          next.cacheWrite += u.cacheWrite;
-          next.cost += u.cost?.total ?? 0;
-        } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-          const u = entry.usage;
-          next.input += u.input;
-          next.output += u.output;
-          next.cacheRead += u.cacheRead;
-          next.cacheWrite += u.cacheWrite;
-          next.cost += u.cost?.total ?? 0;
-        }
-      }
-    } catch { /* ignore */ }
-    stats = next;
-  }
-
-  function render(ctx: ExtensionContext) {
+  function refresh(_event: unknown, ctx: ExtensionContext) {
+    const stats = summarize(ctx.sessionManager.getEntries());
     const t = ctx.ui.theme;
     // 显示美化模型名（CC · DeepSeek V4 Flash），而非带厂商前缀的原始 id
     const modelName = ctx.model?.name || ctx.model?.id || "?";
     const usage = ctx.getContextUsage();
-    const maxCtx = ctx.model?.contextWindow ?? 0;
-    const ctxPct = usage?.percent != null ? `${usage.percent.toFixed(1)}%/${formatTokens(maxCtx)}` : "?/?";
+    const maxCtx = usage?.contextWindow ?? ctx.model?.contextWindow;
+    const percent = usage?.percent != null ? `${usage.percent.toFixed(1)}%` : "?";
+    const ctxPct = `${percent}/${maxCtx ? formatTokens(maxCtx) : "?"}`;
 
     // 模型名 — 亮色
     ctx.ui.setStatus("s1", t.fg("accent", modelName));
@@ -110,7 +89,7 @@ export default function (pi: ExtensionAPI) {
             : "error";
     ctx.ui.setStatus("s5", t.fg(hitColor, `缓存命中 ${hitStr}`));
 
-    // 费用 — 与内置 footer 同口径（provider 真实费用，美元；0 时不显示）
+    // 费用 — 与内置 footer 同口径（美元；0 时不显示）
     if (stats.cost > 0) {
       ctx.ui.setStatus("s6", t.fg("warning", `$${stats.cost.toFixed(3)}`));
     } else {
@@ -124,20 +103,12 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  pi.on("session_start", (_event, ctx) => {
-    scanHistory(ctx);
-    render(ctx);
-  });
-
-  // agent_end 时所有消息已持久化到 sessionManager（message_end 时 appendMessage），
-  // 全量重扫与内置 footer 的渲染结果保持一致。
-  pi.on("agent_end", (_event, ctx) => {
-    scanHistory(ctx);
-    render(ctx);
-  });
-
+  pi.on("session_start", refresh);
+  pi.on("agent_end", refresh);
+  pi.on("model_select", refresh);
+  pi.on("session_compact", refresh);
+  pi.on("session_tree", refresh);
+  // 异步标题可能晚于 agent_end，此时命名用量也已写入会话。
+  pi.on("session_info_changed", refresh);
   pi.on("session_shutdown", (_event, ctx) => clear(ctx));
-  pi.on("model_select", (_event, ctx) => render(ctx));
-  pi.on("session_compact", (_event, ctx) => { scanHistory(ctx); render(ctx); });
-  pi.on("session_tree", (_event, ctx) => { scanHistory(ctx); render(ctx); });
 }

@@ -1,7 +1,7 @@
 /**
  * Command Chinese 指令汉化插件
  *
- * pi 指令保持英文原名，但补全/帮助中的说明文字汉化为中文：
+ * pi 指令保持英文原名，补全和 /all 中的说明文字汉化为中文。
  *
  * 1. 补全汉化：输入 / 时，命令补全列表中的每条说明替换为中文
  * 2. /all 命令：列出全部指令 + 中文说明一览（内置 + 扩展 + 模板 + skill）
@@ -20,10 +20,8 @@ import { join } from "node:path";
 /** 检测新指令的轮询间隔（毫秒） */
 const POLL_INTERVAL_MS = 30_000;
 
-// ── 基础命令 → 中文说明映射（内置 + 已知插件）──────────────
-const DEFAULT_CN_MAP: Record<string, string> = {
-  // 内置交互命令
-  help: "帮助",
+// pi.getCommands() 不包含交互式内置命令，测试对照宿主的 BUILTIN_SLASH_COMMANDS。
+const BUILTIN_CN_MAP = {
   model: "切换模型",
   settings: "设置",
   thinking: "设置思考等级",
@@ -42,22 +40,25 @@ const DEFAULT_CN_MAP: Record<string, string> = {
   logout: "登出",
   reload: "重载扩展/配置",
   quit: "退出",
-  exit: "退出",
   copy: "复制最后一条回复",
   export: "导出会话（HTML / JSONL）",
   share: "上传会话并返回查看链接",
   bug: "生成发给 pi 开发者的缺陷报告",
   trust: "保存项目信任决定",
   hotkeys: "查看当前生效的快捷键",
+};
+
+const DEFAULT_CN_MAP = new Map(Object.entries({
+  ...BUILTIN_CN_MAP,
   // 本仓库自定义扩展
   memory: "项目记忆（两级记忆）",
   switch: "切换模型提供方",
   // Narumiruna 插件
   plan: "计划模式",
-  btw: "顺带一提（上下文提示）",
+  btw: "临时提问，不写入主对话",
   caffeinate: "防休眠",
   subagents: "子代理管理",
-  "wait-what": "等待/澄清",
+  "wait-what": "暂停并请助手解释当前操作",
   // pi-web-access / pi-commandcode-provider / 其他
   "commandcode-refresh": "刷新 Command Code 模型目录",
   "commandcode-status": "查看 Command Code provider 诊断信息",
@@ -65,17 +66,16 @@ const DEFAULT_CN_MAP: Record<string, string> = {
   "commandcode-endpoint": "为单个模型指定 Provider API 路由（auto/responses/chat-completions）",
   "commandcode-diagnostics": "生成可分享的 Command Code 诊断报告",
   "commandcode-zdr": "查看/切换零数据保留（ZDR）开关",
-  websearch: "网页搜索",
-  curator: "搜索结果整理",
-  "google-account": "Google 账号管理",
-  search: "搜索",
+  websearch: "搜索网页并筛选结果",
+  curator: "配置搜索结果整理流程",
+  "google-account": "查看 Gemini Web 当前使用的 Google 账号",
+  search: "浏览已保存的网页搜索结果",
   mcp: "MCP 服务器管理（内置）",
-  llama: "本地 Llama 模型",
-  // 命令补全可能带 argumentHint（value 形如 "goal"），前缀匹配用
-};
+  llama: "管理 llama.cpp 路由模型",
+}));
 
 // ── 二级/三级指令（子命令/参数）→ 中文说明映射 ──────────────
-// 键为 "命令名 子命令"，补全候选/help 展示时据此汉化 description
+// 键为 "命令名 子命令"，补全和 /all 共享同一份说明。
 const SUB_CN_MAP: Record<string, string> = {
   // 内置 MCP 服务器管理（pi 0.99）
   "mcp login": "登录需要授权的 MCP 服务器",
@@ -105,14 +105,17 @@ const SUB_CN_MAP: Record<string, string> = {
   "subagents help": "子代理设置帮助",
   // memory 子命令
   "memory global": "全局记忆（跨项目）",
+  "memory search": "按关键词检索项目和全局记忆",
+  "memory index": "增量整理项目和全局记忆索引",
+  "memory index force": "强制重建当前模式的记忆索引",
   "memory save": "保存当前记忆",
+  "memory compact": "压缩项目记忆",
   "memory clear": "清空项目记忆",
   "memory clear-global": "清空全局记忆",
   "memory cloud": "云同步管理",
   "memory rag": "查看整理子任务、检索模式与切片入库状态",
   "memory rag index": "增量整理记忆切片与检索索引",
   "memory rag rebuild": "重建切片缓存与当前模式的索引",
-  "memory index force": "强制重建当前模式的记忆索引",
   "memory cloud set": "配置云同步仓库",
   "memory cloud push": "推送记忆到云端",
   "memory cloud pull": "从云端拉取记忆",
@@ -128,42 +131,39 @@ const SUB_CN_MAP: Record<string, string> = {
   "switch commandcode": "切到 Command Code",
   "switch deepseek": "切到 DeepSeek 直连",
   "switch opencode-go": "切到 OpenCode Go",
+  "switch opencode": "切到 OpenCode Go（go 的别名）",
+  "commandcode-plan refresh": "重新探测套餐内可用模型",
+  "commandcode-plan list": "列出快照中的可用模型和不可用原因",
   // commandcode-* 子命令（pi-commandcode-provider）
-  "commandcode-refresh": "刷新 Command Code 模型目录",
-  "commandcode-status": "查看 Command Code provider 诊断信息",
-  "commandcode-quota": "查看 Command Code 账号用量与配额",
-  "commandcode-endpoint auto": "恢复该模型的目录路由",
-  "commandcode-endpoint responses": "该模型改走 OpenAI Responses 通道",
-  "commandcode-endpoint chat-completions": "该模型改走 Chat Completions 通道",
+  "commandcode-endpoint <model-id> auto": "恢复该模型的目录路由",
+  "commandcode-endpoint <model-id> responses": "该模型改走 OpenAI Responses 通道",
+  "commandcode-endpoint <model-id> chat-completions": "该模型改走 Chat Completions 通道",
   "commandcode-zdr on": "开启零数据保留（写入 agent settings.json）",
   "commandcode-zdr off": "关闭零数据保留（CMD_ZDR 环境变量优先）",
 };
 
-/** 内置命令名（用于 /all 的分组展示） */
-const BUILTIN_NAMES = [
-  "help", "model", "settings", "thinking", "compact", "tree", "new",
-  "resume", "fork", "clone", "name", "session", "import", "changelog",
-  "scoped-models", "login", "logout", "reload", "quit", "exit",
-  "copy", "export", "share", "bug", "trust", "hotkeys",
-];
-
 const hasCjk = (s: string) => /[\u4e00-\u9fff]/.test(s);
 const baseName = (name: string) => name.replace(/:\d+$/, "");
 
-/** 从输入行提取当前正在补全的命令名（如 "/memory cloud" → "memory"） */
-function extractCurrentCommand(line: string): string | undefined {
-  const m = /^\s*\/([a-zA-Z0-9-]+)(?::\d+)?(?:\s|$)/.exec(line);
-  return m?.[1];
+/** Pi 在原说明前拼入参数提示和来源。来源放到末尾，避免长仓库地址挤掉中文说明。 */
+function commandDescription(description: string | undefined, cn: string): string {
+  if (!description || description === cn) return cn;
+  // 扩展和提示模板：[u]、[p]、[t] 或 [u:git:…]、[p:npm:…]。
+  const tagged = /^(?:(.+? — ))?(\[[upt](?::[^\]]+)?\])(?=\s|$)/.exec(description);
+  if (tagged) return `${tagged[1] ?? ""}${cn} ${tagged[2]}`;
+  // 内置命令无来源标记，如 <provider/model> — Select model。
+  return (/^<[^>]+> — /.exec(description)?.[0] ?? "") + cn;
 }
 
 /** 查找子命令/参数的中文说明（支持多级，如 "memory cloud push" 逐级回退） */
-function lookupSubCn(cmdName: string, arg: string): string | undefined {
+function lookupSubCn(cmdName: string, arg: string, description?: string): string | undefined {
   const parts = arg.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return undefined;
-  // 从最长组合开始逐级回退：memory cloud push → memory cloud → memory
-  for (let i = parts.length; i >= 1; i--) {
+  // 服务器名候选的说明是动态状态，保留不认识的状态，不能覆盖成登录或重连说明。
+  if (cmdName === "mcp" && parts.length > 1) return translateMcpState(description);
+  // 只在候选没有独立说明时回退到上级子命令。
+  for (let i = parts.length; i > 0; i--) {
     const cn = SUB_CN_MAP[`${cmdName} ${parts.slice(0, i).join(" ")}`];
-    if (cn) return cn;
+    if (cn || description) return cn;
   }
   return undefined;
 }
@@ -174,7 +174,7 @@ function lookupSubCn(cmdName: string, arg: string): string | undefined {
  * `/mcp login|logout|reconnect <server>` 的服务器名补全说明由 pi 内置 MCP 扩展的
  * describeState() 生成，形如：
  *   disabled / starting / needs sign-in / connecting… / disconnected
- *   failed: <错误首行> / connected · 46 tools · 5 resources
+ *   failed: <错误首行> / connected · 46 tools · resources
  * 这些字符串不在插件命令表里，只能在补全阶段换算。
  */
 function translateMcpState(desc: string | undefined): string | undefined {
@@ -189,95 +189,77 @@ function translateMcpState(desc: string | undefined): string | undefined {
     case "disconnected": return "已断开";
     case "not connected": return "未连接";
   }
-  if (text.startsWith("failed")) {
+  if (text === "failed" || text.startsWith("failed:")) {
     const detail = text.slice("failed".length).replace(/^:\s*/, "");
     return detail ? `连接失败：${detail}` : "连接失败";
   }
-  const m = /^connected(?:\s*·\s*(\d+)\s+tools?)?(?:\s*·\s*(\d+)\s+resources?)?$/.exec(text);
+  const m = /^connected(?:\s*·\s*(\d+)\s+tools?)?(?:\s*·\s*(?:(\d+)\s+)?resources?)?$/.exec(text);
   if (!m) return undefined;
   const parts = ["已连接"];
   if (m[1]) parts.push(`${m[1]} 个工具`);
   if (m[2]) parts.push(`${m[2]} 个资源`);
+  else if (text.endsWith("resources")) parts.push("支持资源");
   return parts.join(" · ");
 }
 
 export default function (pi: ExtensionAPI) {
-  let CN_MAP = { ...DEFAULT_CN_MAP };
-  let generation = 0;
-  /** 尝试精确匹配或带 skill:/模板前缀的 name */
+  // 动态翻译按完整调用名存储，避免 foo:1 / foo:2 或 plan / skill:plan 串用说明。
+  const translations = new Map<string, string>();
   function lookupCn(name: string): string | undefined {
-    if (CN_MAP[name]) return CN_MAP[name];
-    // skill:foo / template:foo 尝试去掉前缀后的名字直接匹配
-    if (name.includes(":")) {
-      const plain = name.slice(name.indexOf(":") + 1);
-      if (CN_MAP[plain]) return CN_MAP[plain];
-    }
-    return undefined;
+    return translations.get(name) ?? DEFAULT_CN_MAP.get(baseName(name));
   }
 
   // 已知命令集合（用于检测新增指令）
   const known = new Set<string>();
-  // 用户配置的中文映射（懒加载）
-  let userMap: Record<string, string> | null = null;
-  // 已提示过的未汉化命令
-  const notifiedUntranslated = new Set<string>();
+  // 同一会话的 session_start、resources_discover 和 /all 共用一次读取。
+  let userMap: Promise<Map<string, string>> | undefined;
   // 新指令轮询定时器（每次会话启动重建，结束时清除）
   let pollTimer: ReturnType<typeof setInterval> | undefined;
 
   // ── 加载用户配置 .pi/command-cn-map.json ──────────────────
-  async function loadUserMap(cwd: string): Promise<Record<string, string>> {
+  async function loadUserMap(cwd: string): Promise<Map<string, string>> {
     try {
       const raw = await readFile(join(cwd, CONFIG_DIR_NAME, "command-cn-map.json"), "utf-8");
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-      return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return new Map();
+      return new Map(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
     } catch {
-      return {};
+      return new Map();
     }
   }
 
   // ── 自动汉化钩子：检测新指令并采纳中文说明 ────────────────
   async function checkNewCommands(ctx: Pick<ExtensionContext, "cwd" | "ui">) {
     try {
-      const commands = pi.getCommands();
-      const news = commands.filter((c) => !known.has(c.name));
+      const pending = (userMap ??= loadUserMap(ctx.cwd));
+      const mapping = await pending;
+      if (pending !== userMap) return; // 已切换会话，旧读取结果作废。
+
+      // 等配置就绪后再检查和登记，避免多个并发检测重复发送同一批指令。
+      const news = pi.getCommands().filter((c) => !known.has(c.name));
       if (news.length === 0) return;
-
-      const currentGeneration = generation;
-      const mapping = userMap ?? await loadUserMap(ctx.cwd);
-      if (currentGeneration !== generation) return;
-      userMap = mapping;
-      for (const c of commands) known.add(c.name);
-
-      const adopted: string[] = [];
       const untranslated: string[] = [];
       for (const cmd of news) {
+        known.add(cmd.name);
+        if (DEFAULT_CN_MAP.has(cmd.name)) continue;
         const base = baseName(cmd.name);
-        if (lookupCn(base)) continue;
         const desc = cmd.description ?? "";
-        if (hasCjk(desc)) {
-          CN_MAP[base] = desc; // 新插件自带中文描述 → 直接采纳
-          adopted.push(cmd.name);
-        } else if (userMap[base]) {
-          CN_MAP[base] = userMap[base]; // 用户配置补充
-          adopted.push(cmd.name);
-        } else {
-          untranslated.push(cmd.name);
-        }
+        const cn = hasCjk(desc) ? desc : mapping.get(cmd.name) ?? mapping.get(base)
+          ?? mapping.get(base.replace(/^(skill|template):/, ""));
+        if (cn) translations.set(cmd.name, cn);
+        else if (!DEFAULT_CN_MAP.has(base)) untranslated.push(cmd.name);
       }
 
-      // 钩子：通知其他扩展有新指令（可监听并回传翻译）
+      // 钩子：通知其他扩展有新指令
       pi.events.emit("command-chinese:commands-updated", {
         commands: news.map((c) => ({ name: c.name, description: c.description ?? "" })),
         untranslated,
       });
 
       // 提示无法自动汉化的新指令（每个命令只提示一次）
-      const fresh = untranslated.filter((n) => !notifiedUntranslated.has(n));
-      for (const n of untranslated) notifiedUntranslated.add(n);
-      if (fresh.length > 0) {
+      if (untranslated.length > 0) {
         ctx.ui.notify(
-          `检测到新指令未汉化：${fresh.join("、")}。可在 .pi/command-cn-map.json 中添加中文说明：{ "${baseName(fresh[0])}": "中文说明" }`,
+          `检测到新指令未汉化：${untranslated.join("、")}。可在 .pi/command-cn-map.json 中添加中文说明：{ "${untranslated[0]}": "中文说明" }`,
           "info",
         );
       }
@@ -288,7 +270,7 @@ export default function (pi: ExtensionAPI) {
   // session_shutdown 在模块加载时注册一次即可：放到 session_start 里会每开一个会话就往
   // runner 的处理器列表里追加一条，长期使用（/new、/resume、/fork、/reload）会不断膨胀。
   pi.on("session_shutdown", () => {
-    generation += 1;
+    userMap = undefined;
     if (pollTimer !== undefined) {
       clearInterval(pollTimer);
       pollTimer = undefined;
@@ -296,11 +278,9 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_start", (_event, ctx) => {
-    generation += 1;
     known.clear();
-    notifiedUntranslated.clear();
-    userMap = null;
-    CN_MAP = { ...DEFAULT_CN_MAP };
+    userMap = undefined;
+    translations.clear();
     // 立即检测一次 + 定时轮询新增插件指令
     void checkNewCommands(ctx);
     if (pollTimer !== undefined) clearInterval(pollTimer);
@@ -308,29 +288,31 @@ export default function (pi: ExtensionAPI) {
     pollTimer.unref();
 
     ctx.ui.addAutocompleteProvider((current) => ({
-      triggerCharacters: ["/"],
+      triggerCharacters: current.triggerCharacters,
       async getSuggestions(lines, line, col, options) {
+        const beforeCursor = (lines[line] ?? "").slice(0, col).trimStart();
         const base = await current.getSuggestions(lines, line, col, options);
-        if (!base || base.items.length === 0) return base;
-        const currentLine = lines[line] ?? "";
-        const cmdName = extractCurrentCommand(currentLine);
+        if (!base || !base.items.length || options?.force || !beforeCursor.startsWith("/")) return base;
+        // CombinedAutocompleteProvider 的命令名和参数 value 都不带斜杠。
+        // 命令名的 prefix 含 "/"，参数的 prefix 则是首个空格后的全部文本。
+        const space = beforeCursor.indexOf(" ");
+        const cmdName = space < 0 ? undefined : baseName(beforeCursor.slice(1, space));
+        const prefix = space < 0 ? beforeCursor : beforeCursor.slice(space + 1);
+        if (base.prefix !== undefined && base.prefix !== prefix) return base;
+        if (space >= 0 && (prefix.startsWith("@") || prefix.startsWith("#") || current.triggerCharacters?.includes(prefix[0]))) {
+          return base;
+        }
         const items = base.items.map((item) => {
-          const raw = String(item.value ?? "").trim();
-          // 子命令/参数补全（value 不带 "/"，如 "cloud push"）：查组合键
-          if (!raw.startsWith("/") && cmdName) {
-            // MCP 的服务器名补全没有静态表，先换算状态文本（如 "connected · 46 tools"）；
-            // 纯子命令补全无 description，再回退到静态映射；状态换算必须优先于
-            // lookupSubCn，否则 "login github" 会被回退匹配成 "mcp login" 的通用说明。
-            const stateCn = cmdName === "mcp" ? translateMcpState(item.description) : undefined;
-            const subCn = stateCn ?? lookupSubCn(cmdName, raw);
+          if (cmdName !== undefined) {
+            const subCn = lookupSubCn(cmdName, item.value, item.description);
             if (subCn) return { ...item, description: subCn };
+            return item;
           }
-          const name = raw.replace(/^\//, "").replace(/:\d+$/, "");
-          const cn = lookupCn(name);
+          const cn = lookupCn(item.value.replace(/^\//, ""));
           if (!cn) return item;
-          return { ...item, description: cn };
+          return { ...item, description: commandDescription(item.description, cn) };
         });
-        return { ...base, items };
+        return items.every((item, i) => item === base.items[i]) ? base : { ...base, items };
       },
       applyCompletion(lines, line, col, item, prefix) {
         return current.applyCompletion(lines, line, col, item, prefix);
@@ -357,8 +339,7 @@ export default function (pi: ExtensionAPI) {
       lines.push("📋 全部指令一览（指令为英文，说明为中文）\n");
 
       lines.push("▍内置指令");
-      for (const [name, cn] of Object.entries(CN_MAP)) {
-        if (!BUILTIN_NAMES.includes(name)) continue;
+      for (const [name, cn] of Object.entries(BUILTIN_CN_MAP)) {
         lines.push(`  /${name} — ${cn}`);
       }
 
@@ -368,7 +349,7 @@ export default function (pi: ExtensionAPI) {
         lines.push("\n▍扩展指令");
         for (const cmd of ext) {
           const base = baseName(cmd.name);
-          const cn = CN_MAP[base] ?? cmd.description ?? "";
+          const cn = lookupCn(cmd.name) ?? cmd.description ?? "";
           lines.push(`  /${cmd.name} — ${cn}`);
           // 展示该命令的二级/三级指令中文说明
           for (const [key, subCn] of Object.entries(SUB_CN_MAP)) {
@@ -382,7 +363,7 @@ export default function (pi: ExtensionAPI) {
       if (templates.length > 0) {
         lines.push("\n▍提示模板");
         for (const cmd of templates) {
-          const cn = lookupCn(baseName(cmd.name)) ?? cmd.description ?? "";
+          const cn = lookupCn(cmd.name) ?? cmd.description ?? "";
           lines.push(`  /${cmd.name} — ${cn}`);
         }
       }
@@ -390,7 +371,7 @@ export default function (pi: ExtensionAPI) {
       if (skills.length > 0) {
         lines.push("\n▍技能");
         for (const cmd of skills) {
-          const cn = lookupCn(baseName(cmd.name)) ?? cmd.description ?? "";
+          const cn = lookupCn(cmd.name) ?? cmd.description ?? "";
           lines.push(`  /${cmd.name} — ${cn}`);
         }
       }
