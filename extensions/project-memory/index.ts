@@ -13,7 +13,8 @@ import { buildIndex, loadIndex, loadScopeView } from "./lib/indexing.ts";
 import { retrieveMemories, readSection, searchPage, explain } from "./lib/retrieval.ts";
 import { clearLexicalCache } from "./lib/lexical.ts";
 import { maintainIndex } from "./lib/maintenance.ts";
-import { loadRagConfig, ragConfigPath, modelKey } from "./lib/embedding.ts";
+import { closeEmbeddings, loadRagConfig, ragConfigPath, modelKey } from "./lib/embedding.ts";
+import { localAssetsPresent } from "./lib/local-encoder.ts";
 import { readVectors, databasePath, discardDatabase } from "./lib/store.ts";
 import { cloudPush, needsAutoPush } from "./lib/sync.ts";
 import { CLOUD_COMMANDS, cloudCommand } from "./lib/cloud-commands.ts";
@@ -42,6 +43,7 @@ export default function (pi: ExtensionAPI) {
   const injected = new MemoryContext();
   const lastRead = new Map<string, string>();
   const afterPurge = (global: boolean) => {
+    closeEmbeddings();
     clearLexicalCache();
     injected.reset();
     if (!global) sessionChanges.clear();
@@ -101,6 +103,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_tree", resetContext);
   pi.on("session_shutdown", () => {
     background.abort();
+    closeEmbeddings();
     clearLexicalCache();
   });
 
@@ -440,6 +443,11 @@ export default function (pi: ExtensionAPI) {
         try {
           const config = await loadRagConfig();
           const lines = [`配置：${ragConfigPath()}`, config ? `混合检索：${config.model} / ${config.dimensions} 维` : "模型协作切片 + BM25：复用当前聊天模型的独立后台上下文，无需 embedding 服务"];
+          if (config?.mode === "local") {
+            const ready = await localAssetsPresent(config.modelDir);
+            lines.push(`本地 CPU · 余弦阈值 ${config.minSimilarity} · 查询超时 ${config.queryTimeoutMs} 毫秒`,
+              `模型目录：${config.modelDir}`, ready ? "模型文件大小正常，加载时校验 SHA-256" : "模型文件缺失或大小异常，请检查 /memory doctor");
+          }
           for (const scope of ["project", "global"] as const) {
             const view = await loadScopeView(ctx.cwd, scope);
             if (!view) { lines.push(`${scope}：无记忆`); continue; }
@@ -452,9 +460,14 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
+      let indexAllLocal = false;
       if (arg === "rag index" || arg === "rag rebuild") {
         try {
-          await loadRagConfig(); // Validate optional vector config; the default agent mode needs no endpoint.
+          const rag = await loadRagConfig();
+          if (rag?.mode === "local") {
+            if (!await localAssetsPresent(rag.modelDir)) throw new Error("本地模型文件缺失或大小异常，请检查 /memory doctor");
+            indexAllLocal = true;
+          }
         } catch (error) {
           ctx.ui.notify(error instanceof Error ? error.message : "RAG 配置无效", "error");
           return;
@@ -476,7 +489,7 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(force ? "正在重新整理全部记忆切片与索引…" : "正在后台整理新增记忆切片与索引…", "info");
         const results: string[] = [];
         for (const scope of ["project", "global"] as const) {
-          const result = await maintain(ctx, { scope, maxBatches: force ? Number.POSITIVE_INFINITY : 3, force });
+          const result = await maintain(ctx, { scope, maxBatches: force || indexAllLocal ? Number.POSITIVE_INFINITY : 3, force });
           results.push(
             `${scope === "global" ? "全局" : "项目"}：本次语义化 ${result.enriched} 条，待处理 ${result.pending} 条` +
               (result.error ? `（${result.error}）` : ""),

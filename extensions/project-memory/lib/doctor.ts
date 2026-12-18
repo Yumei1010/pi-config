@@ -6,6 +6,7 @@ import { loadBases } from "./cloud-state.ts";
 import { loadCloudConfig } from "./sync.ts";
 import { hashText, parseMemory } from "./document.ts";
 import { loadRagConfig } from "./embedding.ts";
+import { localAssetsPresent } from "./local-encoder.ts";
 import { listEntries, loadEntries, matchingEntries } from "./entries.ts";
 import { readText, projectMemoryPath, globalMemoryPath } from "./files.ts";
 import { loadIndex } from "./indexing.ts";
@@ -76,7 +77,12 @@ export async function doctor(cwd: string) {
       issues.push(...result.issues.map((msg) => `${scope} · ${msg}`));
     } catch { issues.push(scope + " · 无法读取原文"); }
   }
-  try { await loadRagConfig(); } catch { issues.push("索引配置有误，请检查 memory-rag.json"); }
+  try {
+    const rag = await loadRagConfig();
+    if (rag?.mode === "local" && !await localAssetsPresent(rag.modelDir)) {
+      issues.push("本地模型文件缺失或大小异常，请运行 npm run setup:memory-local 或检查 modelDir");
+    }
+  } catch { issues.push("索引配置有误，请检查 memory-rag.json"); }
   try { await loadBases(); } catch { issues.push("云同步基线损坏，请检查 memory-cloud-state.json"); }
   const config = await loadCloudConfig();
   if (!config && existsSync(join(getAgentDir(), "memory-cloud.json"))) issues.push("云同步配置损坏，请检查 memory-cloud.json");

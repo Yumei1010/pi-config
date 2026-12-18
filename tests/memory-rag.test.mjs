@@ -200,6 +200,35 @@ test("external edits are visible immediately and a corrupt SQLite cache does not
   assert.equal((await searchMemories(f.project, "旧技术")).some((c) => c.text === "旧技术"), false);
 });
 
+test("a deleted entry queued behind a slow vector batch is never sent", async (t) => {
+  const f = await setup(t);
+  const kept = "## 备注 (notes)\n" + Array.from({ length: 32 }, (_, i) => "- kept " + i).join("\n");
+  await writeText(f.file, kept + "\n- delete before send");
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (_, { body }) => {
+    const { input } = JSON.parse(body);
+    calls.push(...input);
+    await writeText(f.file, kept + "\n- added during request");
+    return Response.json({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })) });
+  });
+  const result = await indexVectors(f.project, { maxBatches: Infinity });
+  assert.deepEqual(result, { indexed: 32, pending: 1 });
+  assert.equal(calls.length, 32);
+  assert.doesNotMatch(calls.join(" "), /delete|added during/);
+});
+
+test("switching to offline mode while a request is in flight stops remaining remote batches", async (t) => {
+  const f = await setup(t);
+  await writeText(f.file, "## 备注 (notes)\n" + Array.from({ length: 34 }, (_, i) => "- kept " + i).join("\n"));
+  const request = t.mock.method(globalThis, "fetch", async (_, { body }) => {
+    const { input } = JSON.parse(body);
+    await writeFile(join(f.agent, "memory-rag.json"), JSON.stringify({ mode: "local", enabled: true }));
+    return Response.json({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })) });
+  });
+  await assert.rejects(indexVectors(f.project, { maxBatches: Infinity }), /配置已改变/);
+  assert.equal(request.mock.callCount(), 1);
+});
+
 test("disabled embeddings make no network requests and generic prompts use a bounded overview", async (t) => {
   const f = await setup(t, false);
   await writeText(f.file, "## 当前任务 (progress)\n" + Array.from({ length: 40 }, (_, i) => `- 当前任务 ${i}`).join("\n"));

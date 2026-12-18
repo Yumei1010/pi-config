@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
@@ -50,6 +50,7 @@ async function syntheticCases() {
   const source = await json(new URL("./fixtures/memory-retrieval.json", import.meta.url));
   const annotations = new Map(source.facts.map(([text, kw]) => [sha("project:notes:" + text), { kw: kw.split(" "), summary: "" }]));
   return [{ text: "## 备注 (notes)\n" + source.facts.map(([t]) => "- " + t).join("\n"), annotations,
+    extra: source.crossLanguage?.map(([query, expected]) => ({ query, expected })),
     queries: source.queries.map(([query, expected]) => ({ query, expected })), vectors: source.vectors }];
 }
 
@@ -64,17 +65,53 @@ function metrics(rows) {
       maxCharacters: Math.max(...rows.map((r) => r.injectionCharacters)), emptyInjections: neg.filter((r) => !r.injectionCharacters).length }) };
 }
 
+function latency(times) {
+  const sorted = [...times].sort((a, b) => a - b);
+  const percentile = (p) => +(sorted[Math.floor(sorted.length * p)] ?? 0).toFixed(2);
+  return { queries: times.length, medianMs: percentile(0.5), p95Ms: percentile(0.95) };
+}
+
+// Always profile the same public corpus, even when replaying a private archive. Include reading
+// files and assembling the visible prompt. Hash decisions outside the timed section.
+async function profileRetrieval(root, retrieve) {
+  const data = await json(new URL("./fixtures/memory-retrieval.json", import.meta.url));
+  const entries = Array.from({ length: 500 }, (_, i) =>
+    "- " + data.facts[i % data.facts.length][0] + " TaskEngine_" + i + ".log");
+  const cwd = join(root, "sample");
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await writeFile(join(cwd, ".pi", "memory.md"), "## 备注 (notes)\n" + entries.join("\n"));
+  const prompts = [...data.queries.map(([query]) => query), "task engine 135", "src/cache/IndexBuilder.cs",
+    "线程 Runner", "abc.txt", "no_such_name", "日志 target", "消失的 cache", "同步日志",
+    "ERR_DUPLICATE_REQUEST 重放", "notit/cache", "工 具"];
+  const digest = createHash("sha256");
+  const times = [];
+  for (let i = 0; i < 4; i++) {
+    for (const query of prompts) {
+      const start = performance.now();
+      const result = await retrieve(cwd, query, undefined, { includeChanges: true });
+      times.push(performance.now() - start);
+      digest.update(JSON.stringify(result.decisions.map(({ hit, reason }) => [hit.id, hit.score, hit.evidence, reason])));
+    }
+  }
+  return { entries: entries.length, ...latency(times), decisionsSha256: digest.digest("hex") };
+}
+
 export async function evaluateOffline(options = { prior: [] }) {
   const root = await mkdtemp(join(tmpdir(), "pi-offline-"));
   const prevAgent = process.env.PI_CODING_AGENT_DIR, previousFetch = globalThis.fetch;
   const agent = join(root, "agent");
   process.env.PI_CODING_AGENT_DIR = agent;
   globalThis.fetch = async () => { throw new Error("Network disabled"); };
+  let closeEmbeddings;
   try {
     await mkdir(agent);
     const { maintainIndex } = await import("../extensions/project-memory/lib/maintenance.ts");
     const { parseResponse } = await import("../extensions/project-memory/lib/enrichment.ts");
     const { retrieveMemories, searchMemories } = await import("../extensions/project-memory/lib/retrieval.ts");
+    ({ closeEmbeddings } = await import("../extensions/project-memory/lib/embedding.ts"));
+    const rag = join(agent, "memory-rag.json");
+    const timings = [];
+    let indexedLocally = 0, indexMs = 0;
     const cases = options.report ? await casesFromReport(options, parseResponse) : await syntheticCases();
     const rows = {};
     let entries = 0;
@@ -85,10 +122,18 @@ export async function evaluateOffline(options = { prior: [] }) {
       for (const [name, recorded] of Object.entries(data.recorded ?? {})) {
         (rows["previous_" + name] ??= []).push(...recorded);
       }
-      const evaluate = async (name) => {
-        for (const { query, expected } of data.queries) {
-          const hits = await searchMemories(cwd, query, ["project"]);
+      const evaluate = async (name, queries = data.queries) => {
+        const local = name.startsWith("local");
+        for (const { query, expected } of queries) {
+          const start = performance.now();
           const result = await retrieveMemories(cwd, query);
+          if (local && result.semantic) {
+            if (result.semantic.mode !== "local" || result.semantic.state !== "used") {
+              throw new Error("Local inference unavailable during replay");
+            }
+            if (name === "local") timings.push(performance.now() - start);
+          }
+          const hits = await searchMemories(cwd, query, ["project"]);
           const match = expected && new RegExp(expected, "i");
           const rank = match && hits.findIndex((h) => match.test(h.text)) + 1;
           (rows[name] ??= []).push({ expected: !!expected, rank: rank || null, returned: hits.length,
@@ -97,6 +142,24 @@ export async function evaluateOffline(options = { prior: [] }) {
         }
       };
       await evaluate("bm25");
+      if (options.local && data.extra) await evaluate("bm25CrossLanguage", data.extra);
+      const evaluateLocal = async (name) => {
+        if (!options.local) return;
+        await writeFile(rag, JSON.stringify({ mode: "local", enabled: true,
+          modelDir: options.modelDir, pythonPath: options.pythonPath }));
+        try {
+          const start = performance.now();
+          const result = await maintainIndex({}, cwd, { scope: "project", maxBatches: Infinity });
+          indexMs += performance.now() - start;
+          if (result.error || result.pending || (name === "local" && !result.enriched)) {
+            throw new Error("Local indexing failed: " + (result.error ?? "incomplete coverage"));
+          }
+          indexedLocally += result.enriched;
+          await evaluate(name);
+          if (data.extra) await evaluate(name + "CrossLanguage", data.extra);
+        } finally { await rm(rag, { force: true }); }
+      };
+      await evaluateLocal("local");
       const stub = { model: { id: "replay", provider: "offline" }, modelRegistry: {
         complete: async (_, context) => {
           const output = context.messages[0].content.split("\n").map((line) => {
@@ -111,10 +174,12 @@ export async function evaluateOffline(options = { prior: [] }) {
       if (result.pending || result.error) throw new Error("Replay incomplete, supply all --prior reports for the same questions");
       entries += result.enriched;
       await evaluate("enriched");
+      if (options.local && data.extra) await evaluate("enrichedCrossLanguage", data.extra);
+      await evaluateLocal("localWithKeywords");
       if (data.vectors) {
         // Deterministic synthetic directions only. These exercise RRF, not the quality of a real embedding model.
         const dimensions = data.vectors.length + 1;
-        await writeFile(join(agent, "memory-rag.json"), JSON.stringify({
+        await writeFile(rag, JSON.stringify({
           mode: "vector", enabled: true, model: "mock", dimensions, endpoint: "http://offline.invalid/embeddings", minSimilarity: 0.8,
         }));
         globalThis.fetch = async (_, { body }) => Response.json({ data: JSON.parse(body).input.map((text, index) => {
@@ -125,6 +190,7 @@ export async function evaluateOffline(options = { prior: [] }) {
         const indexed = await maintainIndex(stub, cwd, { scope: "project", maxBatches: Infinity });
         if (indexed.error || indexed.pending || !indexed.enriched) throw new Error("Mock embedding failed");
         await evaluate("mockHybrid");
+        await rm(rag, { force: true });
       }
       if (sha(await readFile(file, "utf8")) !== sha(data.text)) throw new Error("Source changed during evaluation");
     }
@@ -142,8 +208,12 @@ export async function evaluateOffline(options = { prior: [] }) {
         changes[key] = changed;
       }
     }
-    return { projects: cases.length, entries, ...summary, ...options.report && { changes } };
+    const localRuntime = { indexed: indexedLocally, indexingMs: Math.round(indexMs), ...latency(timings) };
+    const profile = options.profile ? await profileRetrieval(root, retrieveMemories) : undefined;
+    return { projects: cases.length, entries, ...summary, ...options.local && { localRuntime },
+      ...options.report && { changes }, ...profile && { profile } };
   } finally {
+    closeEmbeddings?.();
     if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgent;
     globalThis.fetch = previousFetch;
@@ -153,11 +223,19 @@ export async function evaluateOffline(options = { prior: [] }) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const options = { prior: [] };
-  for (let i = 2; i < process.argv.length; i += 2) {
-    const [flag, value] = process.argv.slice(i, i + 2);
-    if (!value || !["--prior", "--report", "--archive"].includes(flag)) throw new Error("Use --report <JSON> --archive <local repo> [--prior <JSON>]");
+  for (let i = 2; i < process.argv.length; i++) {
+    const flag = process.argv[i];
+    if (flag === "--local") { options.local = true; continue; }
+    if (flag === "--profile") { options.profile = true; continue; }
+    const value = process.argv[++i];
+    if (!value || !["--prior", "--report", "--archive", "--model-dir", "--python"].includes(flag)) {
+      throw new Error("Use [--profile] [--report <JSON> --archive <local repo> [--prior <JSON>]] [--local [--model-dir <path>] [--python <path>]]");
+    }
     if (flag === "--prior") options.prior.push(value);
+    else if (flag === "--model-dir") options.modelDir = resolve(value);
+    else if (flag === "--python") options.pythonPath = resolve(value);
     else options[flag.slice(2)] = value;
   }
+  if ((options.modelDir || options.pythonPath) && !options.local) throw new Error("--model-dir and --python require --local");
   console.log(JSON.stringify(await evaluateOffline(options), null, 2));
 }

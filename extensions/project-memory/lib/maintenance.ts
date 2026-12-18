@@ -7,8 +7,9 @@ import { indexVectors } from "./vector-indexer.ts";
 export async function maintainIndex(ctx: ExtensionContext, cwd: string, options: MaintenanceOptions = {}):
   Promise<{ enriched: number; pending: number; error?: string }> {
   try {
-    if (!await loadRagConfig()) return await enrichPending(ctx, cwd, options);
-    const result = await indexVectors(cwd, { ...options, scopes: options.scope ? [options.scope] : undefined });
+    const config = await loadRagConfig();
+    if (!config) return await enrichPending(ctx, cwd, options);
+    const result = await indexVectors(cwd, { ...options, scopes: options.scope ? [options.scope] : undefined }, config);
     return { enriched: result.indexed, pending: result.pending };
   } catch (error) {
     return { enriched: 0, pending: 0, error: error instanceof Error ? error.message : "记忆索引失败" };

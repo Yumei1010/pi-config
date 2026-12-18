@@ -7,8 +7,13 @@ import { readVectors } from "./store.ts";
 import { identifierQuery, scoreItems, toHit, type RetrievedChunk } from "./lexical.ts";
 
 export const MIN_RELEVANCE = 1;
-export const hitKey = (hit: RetrievedChunk) => `${hit.sourcePath}:${hit.id}`;
+export const hitKey = (hit: Pick<RetrievedChunk, "sourcePath" | "id">) => `${hit.sourcePath}:${hit.id}`;
 export type ScopeFilter = readonly ("project" | "global")[];
+interface SemanticStatus {
+  mode: "local" | "vector";
+  state: "pending" | "used" | "failed";
+  threshold: number;
+}
 
 export function isGenericQuery(query: string): boolean {
   return /^(继续|接下来|下一步|接着|继续吧|go on|continue|next|proceed|ok|okay|好|可以)?$/i.test(query.trim());
@@ -31,6 +36,17 @@ export function fuseRanks(lists: RetrievedChunk[][]): RetrievedChunk[] {
     });
   }
   return [...merged.values()].sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+}
+
+/** Reserve the first position for an exact phrase or an unambiguous multi-term lead.
+ * A singleton ballot adds one reciprocal rank, preserving the meaning of the final score. */
+export function fuseLocalRanks(lexical: RetrievedChunk[], dense: RetrievedChunk[]): RetrievedChunk[] {
+  const lead = lexical[0];
+  const proof = lead?.evidence;
+  const dominant = proof && !proof.expanded && proof.tokens.length >= 2 &&
+    lead.score >= 2 * (lexical[1]?.score ?? MIN_RELEVANCE);
+  if (!proof || (!proof.exact && !dominant)) return fuseRanks([lexical, dense]);
+  return fuseRanks([lexical, dense, [{ ...lead, evidence: { ...proof, preferred: true } }]]);
 }
 
 async function sources(cwd: string, generic: boolean, scopes?: ScopeFilter) {
@@ -58,17 +74,17 @@ async function sources(cwd: string, generic: boolean, scopes?: ScopeFilter) {
   return { views: views.filter((view) => view !== null), skipped };
 }
 
-/** Refresh even after a failed network wait. Never fall back to stale local candidates. */
+/** Refresh after both successful and failed inference. Never fall back to stale candidates. */
 export async function rank(cwd: string, query: string, scopes?: ScopeFilter, automatic = false) {
   const generic = isGenericQuery(query);
   let { views, skipped } = await sources(cwd, automatic && generic, scopes);
   const vectors = new Map<string, Map<string, number[]>>();
   let vector: number[] | undefined;
-  let threshold = 1;
+  let semantic: SemanticStatus | undefined;
   if (views.length && !generic && !identifierQuery(query)) {
     const config = await loadRagConfig().catch(() => null);
     if (config) {
-      threshold = config.minSimilarity;
+      semantic = { mode: config.mode, state: "pending", threshold: config.minSimilarity };
       for (const view of views) {
         if (view.index.scope.startsWith("library:")) continue;
         try {
@@ -78,6 +94,7 @@ export async function rank(cwd: string, query: string, scopes?: ScopeFilter, aut
       }
       if (vectors.size) {
         vector = await embedQuery(config, query).catch(() => undefined);
+        semantic.state = vector ? "used" : "failed";
         ({ views, skipped } = await sources(cwd, automatic && generic, scopes));
       }
     }
@@ -88,17 +105,29 @@ export async function rank(cwd: string, query: string, scopes?: ScopeFilter, aut
   const raw = scoreItems(items, query).map(attach);
   const lexical = raw.filter((h) => h.score >= MIN_RELEVANCE);
   const dense: RetrievedChunk[] = [];
-  if (vector) {
+  if (vector && semantic) {
+    const check = automatic && semantic.mode === "local"
+      ? new Map(lexical.map((hit) => [hitKey(hit), hit.evidence])) : undefined;
     for (const { scope, chunk } of items) {
       const stored = vectors.get(chunk.sourcePath)?.get(chunk.id);
       if (!stored || stored.length !== vector.length) continue;
       const score = stored.reduce((sum, value, i) => sum + value * vector![i], 0);
-      if (score >= threshold) dense.push(attach({ ...toHit(scope, chunk), score,
+      if (score >= semantic.threshold) dense.push(attach({ ...toHit(scope, chunk), score,
         evidence: { similarity: score, fields: ["向量"], tokens: [] } }));
+      else if (check) {
+        const proof = check.get(hitKey(chunk));
+        if (proof) proof.belowThreshold = score;
+      }
     }
     dense.sort((a, b) => b.score - a.score);
+    if (semantic.mode === "local") {
+      // A cluster of near-duplicates must not fill the entire prompt with semantic guesses.
+      if (automatic) dense.sort((a, b) => Number(!!a.meta && a.meta.state !== "active") - Number(!!b.meta && b.meta.state !== "active"));
+      dense.splice(5);
+    }
   }
-  const ranked = dense.length ? fuseRanks([lexical, dense]) : lexical;
+  const ranked = !dense.length ? lexical :
+    semantic?.mode === "local" ? fuseLocalRanks(lexical, dense) : fuseRanks([lexical, dense]);
   const present = new Set(ranked.map(hitKey));
   // RRF uses a bounded rank window. Explicit search may page beyond the window.
   if (dense.length) {
@@ -108,5 +137,5 @@ export async function rank(cwd: string, query: string, scopes?: ScopeFilter, aut
   }
   const weak = raw.filter((hit) => !present.has(hitKey(hit)));
   const overview = isGenericQuery(query) ? items.map(({ scope, chunk }) => attach({ ...toHit(scope, chunk), score: 0 })) : [];
-  return { ranked, weak, overview, skipped, pending: items.filter(({ chunk }) => !chunk.enriched).length };
+  return { ranked, weak, overview, skipped, semantic, pending: items.filter(({ chunk }) => !chunk.enriched).length };
 }

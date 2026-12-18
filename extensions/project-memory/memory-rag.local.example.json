@@ -1,0 +1,6 @@
+{
+  "mode": "local",
+  "enabled": true,
+  "minSimilarity": 0.35,
+  "queryTimeoutMs": 3500
+}

@@ -32,9 +32,11 @@ export function evidence(hit: RetrievedChunk) {
   if (!data) return "概览";
   const fields = [...data.fields];
   if (data.exact) fields.push("精确短语");
+  if (data.preferred) fields.push("文本命中优先");
   if (data.expanded) fields.push("标识符拆词");
   if (data.bm25 != null) fields.push("BM25 加权 " + data.bm25.toFixed(3));
   if (data.similarity != null) fields.push("余弦 " + data.similarity.toFixed(3));
+  if (data.belowThreshold != null) fields.push("余弦 " + data.belowThreshold.toFixed(3) + "（未参与融合）");
   if (data.tokens.length) fields.push("匹配 " + data.tokens.slice(0, 5).map((s) => s.slice(0, 28)).join(" / "));
   return fields.join(" · ");
 }

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { maintainIndex } from "../extensions/project-memory/lib/maintenance.ts";
+import { IndexJobs } from "../extensions/project-memory/lib/index-jobs.ts";
 import { loadIndex, loadScopeView } from "../extensions/project-memory/lib/indexing.ts";
 import { writeText } from "../extensions/project-memory/lib/files.ts";
 import { searchMemories } from "../extensions/project-memory/lib/retrieval.ts";
@@ -13,6 +14,43 @@ import { databasePath } from "../extensions/project-memory/lib/store.ts";
 import { validateSlices } from "../extensions/project-memory/lib/semantic-slices.ts";
 
 const SOURCE = "## 备注 (notes)\n- 安全写入\n  先写临时文件再重命名。\n  缓存根据内容哈希失效。\n";
+
+test("cancelled waiters neither terminate nor bypass the active indexer", async () => {
+  const jobs = new IndexJobs();
+  const gate = Promise.withResolvers();
+  const a = jobs.run("source", {}, () => gate.promise);
+  const started = [];
+  const start = async () => { started.push("run"); return "done"; };
+  for (const maxBatches of [1, Infinity]) {
+    const controller = new AbortController();
+    const waiting = jobs.run("source", { maxBatches, signal: controller.signal }, start);
+    controller.abort();
+    await assert.rejects(waiting, { name: "AbortError" });
+  }
+  const c = jobs.run("source", { force: true }, start);
+  assert.deepEqual(started, []);
+  gate.resolve("background");
+  assert.deepEqual(await Promise.all([a, c]), ["background", "done"]);
+  assert.deepEqual(started, ["run"]);
+});
+
+test("the worker refreshes the source before retrying truncated output", async (t) => {
+  const f = await setup(t);
+  await writeText(f.file, "## 备注 (notes)\n- old first\n- deleted second");
+  const complete = f.ctx.modelRegistry.complete;
+  let first = true;
+  f.ctx.modelRegistry.complete = async (...args) => {
+    if (!first) return complete(...args);
+    first = false;
+    await writeText(f.file, "## 备注 (notes)\n- replacement");
+    return { stopReason: "length", content: [] };
+  };
+  const result = await maintainIndex(f.ctx, f.project, { scope: "project", maxBatches: Infinity });
+  assert.equal(result.enriched, 1);
+  assert.equal(f.calls.length, 1);
+  assert.match(f.calls[0].context.messages[0].content, /replacement/);
+  assert.doesNotMatch(f.calls[0].context.messages[0].content, /old first|deleted second/);
+});
 
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), "pi-memory-worker-"));

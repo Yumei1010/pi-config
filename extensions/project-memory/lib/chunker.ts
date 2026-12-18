@@ -29,7 +29,8 @@ export function extractChunks(md: string, maxChars = 1200): DocumentChunk[] {
       let size = 0;
       let code: string | undefined;
       const emit = () => {
-        const text = part.map((item) => item.text).join("\n").replace(/^\s*(?:[-*+] |\d+[.)] )/, "").trim();
+        const text = part.length === lines.length ? whole :
+          part.map((item) => item.text).join("\n").replace(/^\s*(?:[-*+] |\d+[.)] )/, "").trim();
         if (text.length >= 2) result.push({ section: section.key, text, order: order++, parentId,
           lineStart: part[0].line, lineEnd: part.at(-1)!.line });
         part = []; size = 0;

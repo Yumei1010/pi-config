@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 export const SECTIONS = [
   "goal",
   "progress",
@@ -146,4 +146,4 @@ export function formatSize(chars: number): string {
 }
 
 
-export const hashText = (text: string): string => createHash("sha256").update(text).digest("hex");
+export const hashText = (text: string): string => hash("sha256", text, "hex");

@@ -51,6 +51,7 @@
 - 只选有效条目。模型写入 completed 章节的新条目自动标记为已完成。插件按 Pi 当前会话中模型实际可见的消息核对内容指纹，重载后仍能去重。压缩、分支切换或上下文编辑移除了先前注入的内容时，条目可以重新入选。
 - 某个来源的条目状态损坏时，跳过该来源并提示检查。其余来源继续参与检索。
 - 较长问题仅匹配某个代码标识符中的一个拆词时，手动搜索仍可查到。没有完整标识符或向量等额外证据时，自动注入会跳过该条目。
+- 较长问题只在生成的关键词中匹配一个中文双字词时，默认跳过。精确短语和有向量佐证的候选仍可入选。独立搜索“不能”等常用问句用词仍可查到原文。
 - “继续”“下一步”等泛提问可补充项目和全局概览。具体问题无匹配时允许空结果。
 - 总计最多 14 个切片，同一父条目最多 2 片。整个注入块含来源、近期文件和提示，最多 2200 字符，且按 UTF-8 字节数除以 3 向上取整估算不超过 1100 tokens。单条长文本可截取预览。模型实际分词会有差异。
 - 跟踪成功的 edit 和 write，最近 20 个路径写入 `.pi/changes.json`。只附上 7 天内与问题相关的至多 3 个路径，泛提问可附近期文件。项目外和 Pi 配置路径会被过滤。
@@ -80,18 +81,43 @@
 
 Markdown 的根列表项、续行、嵌套列表、段落和代码块生成基础切片，目标上限约 1200 字符，单行和代码块保持完整。BM25 在各来源的同一语料中计算，原文权重 3，关键词和摘要各 2，章节标题 1。中文使用双字组合，代码路径和驼峰标识符先整体打分，再拆词补充候选。单独查询错误码、代码路径和驼峰标识符时要求完整名称匹配，跳过向量请求。查询默认不调用模型。
 
+内存仅复用最近一组语料的倒排索引，按原文、章节、关键词和摘要校验。大于约 25 万字符的语料不保留该缓存。每次检索从当前文件取正文位置和条目状态，清空记忆或退出会话时释放缓存。
+
 默认使用[模型协作模式](memory-rag.example.json)。后台整理复用当前会话的模型与认证，通过独立请求发送本批项目或全局记忆原文，不传主对话历史，不注册工具。模型建议切片行号、关键词、同义词和摘要。主程序验证行号连续、无重叠、完整覆盖、没有切断代码块。命中正文始终取自原文。整理消耗模型额度，已报告的用量通过 `pi.appendUsage` 记入会话。失败、取消或模型不可用时保留基础文本检索。
 
 | 命令 | 用途 |
 | --- | --- |
 | `/memory rag` | 查看模式、切片数量和索引覆盖 |
-| `/memory index`、`/memory rag index` | 增量整理。每个范围至多 3 批，每批最多 16 个基础条目，向量模式每批最多 32 条 |
+| `/memory index` | 增量整理。每个范围至多 3 批，每批最多 16 个基础条目，向量模式每批最多 32 条 |
+| `/memory rag index` | 本地模式补完当前待处理切片。其他模式和 `/memory index` 相同 |
 | `/memory index force` | 重新整理所有基础条目 |
 | `/memory rag rebuild` | 删除项目和全局 SQLite 缓存并重新整理 |
 
 后台维护在原文旁生成 `memory.index.json` 和 `memory.sqlite` 等本机缓存。关键词索引兼容 v3/v4，更新后保存 v5 语义切片方案。SQLite 保存切片和可选向量。使用 Node 自带的 `node:sqlite`，要求 Node ≥22.19，部分版本会显示实验性提示。
 
-### 可选的向量模式
+### 可选的本地中英检索
+
+适合用英文提问、中文记录或经常改换说法的项目。默认安装不需要 Python，也不下载权重。启用后，向量处理由本机 CPU 完成，停用模型整理子任务，已有的切片、关键词和摘要仍可用。命中的原文会按注入规则进入当前聊天模型的上下文。云同步仍由单独的配置控制。
+
+在仓库根目录执行以下命令。建议使用独立的 Python 虚拟环境，安装和运行时使用同一个解释器。
+
+```bash
+python -m pip install numpy onnxruntime tokenizers
+npm run setup:memory-local
+npm run setup:memory-local -- --verify
+```
+
+安装器从 Hugging Face 下载 [Jina 中英模型](https://huggingface.co/jinaai/jina-embeddings-v2-base-zh) 的量化 ONNX 文件和分词器，合计约 164 MB。版本、大小和 SHA-256 固定在[清单](local-model.json)。文件通过校验后才替换目标文件，默认目录是 `~/.cache/pi-project-memory/<revision>`。`--verify` 只在本地校验并试算。系统只提供 `python3` 时可用 `python3 -I -B scripts/setup-memory-local.py`，选项相同。
+
+1. 按[本地模式示例](memory-rag.local.example.json)设置 Pi agent 目录中的 `memory-rag.json`。需要指定解释器时，把安装器最后显示的绝对路径填入 `pythonPath`。指定缓存位置时，在安装命令末尾加 `-- --model-dir <目录>`，并把该目录的绝对路径填入 `modelDir`。
+2. 在 Pi 执行 `/reload`、`/memory rag index`，用 `/memory rag` 查看当前模型的向量覆盖。切换模式仅接受 agent 级配置，项目中的同名文件不生效。
+3. 用 `/memory explain <问题>` 检查余弦分数、文本命中、过滤原因或回退状态。切回默认模型整理可写入 `{"mode":"agent"}`。
+
+本地进程通过管道接收文本，启动时重新校验实际加载的文件，不执行模型仓库中的代码。每次最多传 8 条，单条截取前 6000 个字符并最多编码 512 个模型 token。逐条独立编码，取平均并归一化为 768 维向量。索引按原文内容和模型版本复用。查询默认超时 3500 毫秒，失败后 30 秒内回退到 BM25。进程空闲 60 秒、会话关闭或清空记忆时释放。
+
+本地检索将最多 5 个余弦分数达到 `minSimilarity`（默认 0.35）的候选与 BM25 融合。精确短语或多词明显领先的文本命中优先。仅靠向量的候选要进入自动注入，最强有效候选须达到 0.40，且该条与最高分相差不超过 0.05。较长问题仅匹配一个中文双字词，且本地余弦低于 0.30、未达到检索阈值时，仅保留给手动搜索。语义相关仍可能答非所问，可核对行号和原文。
+
+### 可选的外部向量服务
 
 仅从 agent 目录读取 `memory-rag.json`。按[向量配置示例](memory-rag.vector.example.json)填写 `mode=vector`、`enabled=true`、完整 endpoint、model 和 dimensions。需要凭据时用 apiKeyEnv 指定环境变量。旧版只有 enabled 的配置仍可用。切回默认模式可填 `{"mode":"agent"}`。配置在下一次操作时生效。
 
@@ -134,19 +160,31 @@ Markdown 的根列表项、续行、嵌套列表、段落和代码块生成基�
 
 ## 维护和验证
 
-`index.ts` 连接 Pi 的事件、命令和工具。`lib/repository.ts` 负责写入、版本和清空，`entries.ts` 负责身份和状态，`ranking.ts` 负责多来源排序，`retrieval.ts` 负责搜索分页、注入预算和解释。云同步的版本判定、Git 操作和命令入口分别位于 `cloud-state.ts`、`cloud-git.ts` 和 `cloud-commands.ts`。
+`index.ts` 连接 Pi 的事件、命令和工具。`lib/repository.ts` 负责写入、版本和清空，`entries.ts` 负责身份和状态，`ranking.ts` 负责多来源排序，`injection-policy.ts` 判断自动注入证据，`retrieval.ts` 负责分页、预算和解释。`index-jobs.ts` 协调同一来源的索引任务，分批处理时重新核对原文和配置。云同步的版本判定、Git 操作和命令入口分别位于 `cloud-state.ts`、`cloud-git.ts` 和 `cloud-commands.ts`。
 
 ```bash
 npm run typecheck
 npm test
 npm run eval:memory
+npm run eval:memory -- --profile
 ```
+
+`--profile` 额外构造 500 条合成记忆，执行 156 次默认文本检索，报告文件读取、排序和注入组装的总耗时中位数、P95 及决策摘要。在同一机器和临时目录环境下比较两次结果，决策摘要可用于核对候选顺序、分数、证据和跳过原因。
 
 离线评测使用合成语料、固定关键词和模拟向量，在临时目录比较首位命中、前五命中、MRR、实际可见的答案和无关问题。模拟向量只验证融合流程，无法代表真实模型效果。回放已有评测时，提供完成的历史报告和本地存档仓库。若历史报告复用了先前的切片结果，用一个或多个 `--prior` 补齐模型输出。脚本校验题集和原文哈希，不访问报告中记录的原始路径，不重调模型。
 
 ```bash
 node --experimental-strip-types scripts/eval-memory-offline.mjs --report <已完成报告> --archive <本机记忆仓库> --prior <早期报告>
 ```
+
+安装本地模型后，可离线验证 Pi 加载、向量复用和完整性检查，并比较真实向量与关键词检索。评测用临时 agent 目录，不读取日常使用的配置。自定义目录和解释器可通过评测参数 `--model-dir`、`--python` 指定，集成测试分别使用 `PI_MEMORY_TEST_MODEL_DIR`、`PI_MEMORY_TEST_PYTHON`。
+
+```bash
+npm run test:memory-local
+npm run eval:memory -- --local
+```
+
+历史回放也支持 `--local`。报告中 `local` 从原文建向量，`localWithKeywords` 复用已有关键词。合成评测的 `CrossLanguage` 组含 30 道英文正例和 40 道中英文无答案问题。`hitAt5` 统计手动检索前五名，`visible` 检查实际注入文本中是否出现答案，`emptyInjections` 统计无答案问题的空注入数。`localRuntime` 单列初始建库和基础题集向量查询的耗时。
 
 真实整理评测使用 `scripts/eval-project-memory.mjs`，显式传入 `--live` 会调用本机默认模型。私有 cases JSON 的 projects 数组包含 name、source 和 queries。每道题包含 id、kind、query，正例另含匹配原文的 expected 正则。把私有题目和报告放在 Git 已忽略的 `.pi/evaluations/`。
 

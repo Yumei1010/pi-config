@@ -52,7 +52,14 @@ export function buildIndex(
   previous: MemoryIndex | null,
 ): MemoryIndex {
   const prevById = new Map((previous?.chunks ?? []).map((chunk) => [chunk.id, chunk]));
-  const prevByText = new Map((previous?.chunks ?? []).map((chunk) => [`${chunk.section}:${normalizeBullet(chunk.text)}`, chunk]));
+  let prevByText: Map<string, IndexedChunk> | undefined;
+  const lookup = (id: string, section: string, text: string) => {
+    const prev = prevById.get(id);
+    if (prev || !previous?.chunks.length) return prev;
+    // Build the legacy, whitespace-insensitive lookup only for a changed or imported entry.
+    prevByText ??= new Map(previous.chunks.map((c) => [`${c.section}:${normalizeBullet(c.text)}`, c]));
+    return prevByText.get(`${section}:${normalizeBullet(text)}`);
+  };
   const seen = new Set<string>();
   const chunks: IndexedChunk[] = [];
   const slicePlans: Record<string, SemanticSlice[]> = {};
@@ -63,11 +70,11 @@ export function buildIndex(
     const lines = item.text.split("\n");
     const parts = plan ?? [{ start: 1, end: lines.length, kw: [], summary: "" }];
     for (const [partIndex, part] of parts.entries()) {
-      const text = lines.slice(part.start - 1, part.end).join("\n").trim();
-      const id = hashText(`${scope}:${item.section}:${text}`);
+      const text = parts.length === 1 ? item.text : lines.slice(part.start - 1, part.end).join("\n").trim();
+      const id = parts.length === 1 ? baseId : hashText(`${scope}:${item.section}:${text}`);
       if (seen.has(id)) continue;
       seen.add(id);
-      const prev = prevById.get(id) ?? prevByText.get(`${item.section}:${normalizeBullet(text)}`);
+      const prev = plan ? undefined : lookup(id, item.section, text);
       chunks.push({
         id,
         section: item.section,

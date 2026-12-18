@@ -4,6 +4,8 @@ import { readText, globalMemoryPath, projectMemoryPath } from "./files.ts";
 import { loadScopeView, loadIndex, buildIndex, saveIndex } from "./indexing.ts";
 import type { IndexedChunk } from "./indexing.ts";
 import { annotation, validateSlices } from "./semantic-slices.ts";
+import { cancelable, IndexJobs } from "./index-jobs.ts";
+import { loadRagConfig } from "./embedding.ts";
 import type { SemanticSlice } from "./semantic-slices.ts";
 
 const BATCH_SIZE = 16;
@@ -18,21 +20,7 @@ export interface MaintenanceOptions {
   signal?: AbortSignal;
   onUsage?: ExtensionAPI["appendUsage"];
 }
-const workers = new Map<string, Promise<Result>>();
-
-/** Some model providers ignore cancellation. Release this session's worker slot
- * promptly and never apply a late response to the next session. */
-async function cancelable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  let cancel!: () => void;
-  const stopped = new Promise<never>((_, reject) => {
-    cancel = () => reject(signal.reason);
-    if (signal.aborted) cancel();
-    else signal.addEventListener("abort", cancel, { once: true });
-  });
-  try { return await Promise.race([work, stopped]); }
-  finally { signal.removeEventListener("abort", cancel); }
-}
-
+const workers = new IndexJobs<Result>();
 export function parseResponse(raw: string): Map<string, { kw: string[]; summary: string; slices?: unknown }> {
   const output = new Map<string, { kw: string[]; summary: string; slices?: unknown }>();
   let data: unknown[];
@@ -105,6 +93,8 @@ async function runWorker(ctx: ExtensionContext, cwd: string, scope: "project" | 
       todo.push(chunk); chars += cost;
     }
     if (!todo.length) break;
+    if (await loadRagConfig()) return { enriched, pending: pendingCount(), error: "索引模式已改变，停止本轮模型整理" };
+    options.signal?.throwIfAborted();
     const payload = todo.map((chunk) => {
       const text = chunk.text.slice(0, INPUT_LIMIT);
       const numbered = text.split("\n").map((line, i) => `L${i + 1}: ${line}`).join("\n");
@@ -128,6 +118,10 @@ async function runWorker(ctx: ExtensionContext, cwd: string, scope: "project" | 
       if (message.stopReason === "aborted" || message.stopReason === "error") throw new Error("记忆整理失败");
       if (message.stopReason === "length") {
         if (todo.length === 1) return { enriched, pending: pendingCount(), error: "单条记忆整理输出仍超限，保留基础切片检索" };
+        const latest = await loadScopeView(cwd, scope);
+        if (!latest) return { enriched, pending: 0 };
+        view.md = latest.md;
+        view.index = latest.index;
         batchSize = Math.max(1, Math.floor(todo.length / 2));
         batch--; // Retry this maintenance batch at a smaller size without marking entries processed.
         continue;
@@ -181,16 +175,7 @@ export async function enrichPending(ctx: ExtensionContext, cwd: string, options:
   for (const scope of options.scope ? [options.scope] : ["project", "global"] as const) {
     options.signal?.throwIfAborted();
     const file = scope === "global" ? globalMemoryPath() : projectMemoryPath(cwd);
-    const existing = workers.get(file);
-    let result: Result;
-    if (existing && !options.force) result = await existing;
-    else {
-      if (existing) await existing;
-      const work = runWorker(ctx, cwd, scope, options);
-      workers.set(file, work);
-      try { result = await work; }
-      finally { if (workers.get(file) === work) workers.delete(file); }
-    }
+    const result = await workers.run(file, options, () => runWorker(ctx, cwd, scope, options));
     enriched += result.enriched; pending += result.pending;
     if (result.error) return { enriched, pending, error: result.error };
   }

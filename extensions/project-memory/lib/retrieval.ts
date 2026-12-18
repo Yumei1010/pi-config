@@ -1,8 +1,8 @@
 import { isAbsolute } from "node:path";
 import { SECTION_TITLES, hashText, normalizeBullet, parseMemory, formatSize, sectionKeyOf } from "./document.ts";
 import { readChanges } from "./files.ts";
-import { stateName } from "./entries.ts";
-import { identifierQuery, tokenize, type RetrievedChunk } from "./lexical.ts";
+import { injectionFilter } from "./injection-policy.ts";
+import { tokenize, type RetrievedChunk } from "./lexical.ts";
 import { rank, hitKey, isGenericQuery, type ScopeFilter } from "./ranking.ts";
 import { citation, evidence, excerpt, label, scopeName } from "./presentation.ts";
 import type { MemoryScope } from "./indexing.ts";
@@ -71,7 +71,7 @@ async function recentFiles(cwd: string, query: string, generic: boolean, seen: R
 }
 
 export async function retrieveMemories(cwd: string, query: string, maxItems = INJECT_MAX_ITEMS, options: RetrievalOptions = {}) {
-  const { ranked, weak, overview, pending, skipped } = await rank(cwd, query, undefined, true);
+  const { ranked, weak, overview, pending, skipped, semantic } = await rank(cwd, query, undefined, true);
   const cold = !ranked.length;
   const seen = options.seen ?? new Set<string>();
   const decisions: Decision[] = [];
@@ -88,9 +88,7 @@ export async function retrieveMemories(cwd: string, query: string, maxItems = IN
   const render = (rows: string[]) => rows.length || files.length
     ? [...(rows.length ? [title, ...rows] : []), ...files, footer].join("\n") : "";
   const rankedKeys = new Set(ranked.map(hitKey));
-  const question = new Set(tokenize(query, false)).size >= 3;
-  const identifiers = [...query.matchAll(/[a-z0-9_.#+/@-]{2,}/gi)].map(([word]) => word.replace(/\.$/, ""))
-    .filter(identifierQuery).map((word) => word.toLowerCase());
+  const exclude = injectionFilter(query, ranked, semantic?.mode === "local");
   let matched = false;
   const pool = [...ranked, ...overview.filter((item) => !rankedKeys.has(hitKey(item)))]
     .sort((a, b) => Number(!!b.meta?.pinned) - Number(!!a.meta?.pinned));
@@ -101,13 +99,7 @@ export async function retrieveMemories(cwd: string, query: string, maxItems = IN
     const key = injectionKey(hit, shown);
     const normalized = normalizeBullet(hit.text);
     const fallback = !hit.score;
-    let reason = "";
-    const evidence = hit.evidence;
-    if (hit.meta && hit.meta.state !== "active") reason = stateName[hit.meta.state];
-    else if (question && evidence?.expanded && !evidence.exact && evidence.similarity === undefined &&
-        evidence.tokens.length < 2 && !identifiers.some((word) => hit.text.toLowerCase().includes(word))) {
-      reason = "仅命中一个标识符拆词";
-    }
+    let reason = exclude(hit);
     if (reason) {
       decisions.push({ hit, reason });
       continue;
@@ -135,7 +127,7 @@ export async function retrieveMemories(cwd: string, query: string, maxItems = IN
   for (const hit of weak) if (!overview.length) decisions.push({ hit, reason: "低于自动检索阈值" });
   keys.push(...changes.map((c) => c.key));
   const block = render(lines);
-  return { block, hits, pending, cold, matched, decisions, keys, warning: skippedWarning(skipped), tokens: estimatedTokens(block) };
+  return { block, hits, pending, cold, matched, decisions, keys, semantic, warning: skippedWarning(skipped), tokens: estimatedTokens(block) };
 }
 
 export async function explain(cwd: string, query: string, seen: ReadonlySet<string>) {
@@ -148,6 +140,12 @@ export async function explain(cwd: string, query: string, seen: ReadonlySet<stri
     lines.push(`其余 ${omitted} 条（${reasons.join("、")}）`);
   }
   if (!lines.length) lines.push("没有匹配的记忆。");
+  if (result.semantic) {
+    const { mode, state, threshold } = result.semantic;
+    const status = state === "used" ? "已参与检索，余弦阈值 " + threshold :
+      state === "pending" ? "尚无索引，使用 BM25" : "推理失败或超时，使用 BM25";
+    lines.unshift((mode === "local" ? "本地向量" : "服务向量") + " · " + status);
+  }
   if (result.warning) lines.push(result.warning);
   return [`自动注入预览 · ${result.hits.length} 条 · ${result.block.length}/${INJECT_CHAR_BUDGET} 字符 · 估算 ${result.tokens}/${INJECT_TOKEN_BUDGET} tokens`, ...lines].join("\n");
 }

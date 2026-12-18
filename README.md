@@ -32,7 +32,7 @@ pi update --extensions   # 拉取本仓库最新提交并重装依赖
 | **minimal-statusline** | 极简多彩状态栏（模型/上下文/Token/费用/缓存命中） | [README](extensions/minimal-statusline/README.md) |
 | **commandcode-plan** | Command Code 套餐过滤：模型列表只留当前套餐可用的模型 | [README](extensions/commandcode-plan/README.md) |
 | **provider-switch** | DeepSeek / OpenCode Go / Command Code 模型切换 | [README](extensions/provider-switch/README.md) |
-| **project-memory** | 项目与全局记忆、按需订阅的共享库、条目与版本管理、可解释检索、可选向量和冲突保护的 Git 同步 | [README](extensions/project-memory/README.md) |
+| **project-memory** | 项目与全局记忆、按需订阅的共享库、条目与版本管理、可解释检索、可选本地中英向量或外部向量服务和冲突保护的 Git 同步 | [README](extensions/project-memory/README.md) |
 | **command-chinese** | 指令说明汉化 + /all 指令一览 | [README](extensions/command-chinese/README.md) |
 | **session-auto-name** | 根据首条用户请求生成会话标题，记录命名用量并保留手动命名 | [README](extensions/session-auto-name/README.md) |
 

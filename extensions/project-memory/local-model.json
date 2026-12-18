@@ -1,0 +1,18 @@
+{
+  "model": "jinaai/jina-embeddings-v2-base-zh",
+  "revision": "c1ff9086a89a1123d7b5eff58055a665db4fb4b9",
+  "dimensions": 768,
+  "maxTokens": 512,
+  "files": [
+    {
+      "path": "onnx/model_quantized.onnx",
+      "size": 161565239,
+      "sha256": "0a221ee9e6a6647ccc59cee7bdd26a7b8cf0c0cd3481a65f358d9585a23f02f4"
+    },
+    {
+      "path": "tokenizer.json",
+      "size": 2030772,
+      "sha256": "0046da43cc8c424b317f56b092b0512aaaa65c4f925d2f16af9d9eeb4d0ef902"
+    }
+  ]
+}

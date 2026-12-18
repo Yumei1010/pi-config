@@ -50,6 +50,15 @@ test("multi-token ties follow source order, independent of term order and warm-u
   }
 });
 
+test("question words alone cannot bring in an unrelated restriction", async (t) => {
+  const f = await fixture(t);
+  await f.write(notes + "- 导出文件不能覆盖原始目录。\n- what is an artifact?\n");
+  assert.equal(await f.ask("能不能用容器跑？"), undefined);
+  assert.equal(await f.ask("What credentials are needed?"), undefined);
+  assert.match(await f.cmd("search 不能"), /不能覆盖/);
+  assert.match(await f.cmd("search what"), /artifact/);
+});
+
 test("manual search finds exact Chinese bigrams, embedded paths and the tail of a very long entry", async (t) => {
   const f = await fixture(t);
   await f.write(notes + "- " + "例".repeat(2400) + "索引 src/cache/IndexBuilder.cs 末尾\n");

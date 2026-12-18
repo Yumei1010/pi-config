@@ -9,6 +9,12 @@ const STOPWORDS = new Set([
   "会", "不", "吗", "呢", "吧", "啊", "我", "你", "他", "她", "它", "们", "一下", "一个", "可以", "如何",
 ]);
 
+// Keep explicit lookups for these words. A question about another subject needs stronger evidence.
+const QUESTION_WORDS = new Set([
+  "请问", "能否", "不能", "是否", "怎么", "什么", "为何", "哪些", "为什", "有没", "没有",
+  "what", "how", "why", "when", "which", "where", "who", "can", "could", "would", "should", "will",
+]);
+
 /** 分词：拉丁词整词 + 中文单字与 bigram（无分词器时的通用做法） */
 export function tokenize(input: string, expand = true): string[] {
   const tokens: string[] = [];
@@ -43,9 +49,12 @@ export function tokenize(input: string, expand = true): string[] {
 export interface Evidence {
   bm25?: number;
   similarity?: number;
+  /** A measured local score below the retrieval cutoff. It contributes no RRF vote. */
+  belowThreshold?: number;
   fields: string[];
   exact?: boolean;
   expanded?: boolean;
+  preferred?: boolean;
   tokens: string[];
 }
 
@@ -125,8 +134,10 @@ function vocabulary(items: Corpus): Vocabulary {
 }
 
 function scorePass(items: Corpus, query: string, expanded: boolean, vocab: Vocabulary): RetrievedChunk[] {
-  const queryTokens = [...new Set(tokenize(query, expanded))].slice(0, 96);
-  if (!queryTokens.length) return [];
+  const all = [...new Set(tokenize(query, expanded))].slice(0, 96);
+  if (!all.length) return [];
+  const specific = all.filter((term) => !QUESTION_WORDS.has(term));
+  const queryTokens = specific.length ? specific : all;
   const slot = expanded ? "expanded" : "primary";
   const { postings, lengths, avgLength } = vocab[slot] ??= indexTerms(items, expanded);
   const matches = new Map<number, { score: number; fields: number; tokens: string[] }>();
